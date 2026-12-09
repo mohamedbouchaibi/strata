@@ -1,0 +1,23 @@
+# Userspace programs. Built by kernel/build.rs for riscv64imac-unknown-none-elf
+# and embedded in the kernel image. Not part of the root workspace.
+[workspace]
+
+[package]
+name = "strata-user"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[lib]
+name = "ulib"
+
+[dependencies]
+strata-kcore = { path = "../kcore" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+strip = true

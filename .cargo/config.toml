@@ -2,7 +2,7 @@
 # and boot the kernel. Host-side unit tests pass an explicit --target; see
 # tools/host-test.sh.
 [build]
-target = "riscv64gc-unknown-none-elf"
+target = "riscv64imac-unknown-none-elf"
 
-[target.riscv64gc-unknown-none-elf]
+[target.riscv64imac-unknown-none-elf]
 runner = "tools/qemu-run.sh"

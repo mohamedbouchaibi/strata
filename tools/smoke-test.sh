@@ -13,13 +13,15 @@ set -uo pipefail
 
 cd "$(dirname "$0")/.."
 TIMEOUT="${SMOKE_TIMEOUT:-20}"
-ELF=target/riscv64gc-unknown-none-elf/debug/strata-kernel
+ELF=target/riscv64imac-unknown-none-elf/debug/strata-kernel
 LOGDIR="${SMOKE_LOGDIR:-target/smoke}"
 mkdir -p "$LOGDIR"
 failures=0
 
 # run_case <name> <expect-exit: zero|nonzero> <cargo features or ""> <pattern>...
 # A pattern prefixed with '!' must NOT appear in the output.
+# A pattern of the form 'A >> B' requires a line matching A before a line
+# matching B.
 run_case() {
     local name=$1 expect=$2 features=$3
     shift 3
@@ -51,7 +53,14 @@ run_case() {
         ok=0; reason="exit status 0, expected nonzero"
     fi
     for pat in "$@"; do
-        if [[ $pat == !* ]]; then
+        if [[ $pat == *" >> "* ]]; then
+            local a=${pat%% >> *} b=${pat#* >> } la lb
+            la=$(grep -n -m1 -- "$a" "$log" | cut -d: -f1)
+            lb=$(grep -n -m1 -- "$b" "$log" | cut -d: -f1)
+            if [[ -z $la || -z $lb || $la -ge $lb ]]; then
+                ok=0; reason="${reason:+$reason; }order '$a' before '$b' not seen"
+            fi
+        elif [[ $pat == !* ]]; then
             if grep -q -- "${pat:1}" "$log"; then
                 ok=0; reason="${reason:+$reason; }unexpected '${pat:1}'"
             fi
@@ -80,7 +89,21 @@ run_case boot zero "" \
     "selftest: frame allocator ok" \
     "selftest: page permissions ok" \
     "selftest: heap ok" \
+    "hello from pid 2" \
+    "proc: pid 2 (hello) exited with code 0" \
+    "proc: pid 3 (fault-kernel-read) killed: load page fault" \
+    "proc: pid 4 (fault-null-write) killed: store/AMO page fault" \
+    "proc: pid 5 (fault-illegal) killed: illegal instruction" \
+    "syscall-check: ok" \
+    "proc: pid 6 (syscall-check) exited with code 0" \
+    "proc: pid 1 (hog) exited with code 0" \
+    "hello from pid 2 >> hog: done" \
+    "syscall-check: ok >> hog: done" \
+    "proc: all processes finished: 3 exited, 3 killed" \
+    "proc: no frames leaked" \
     "STRATA BOOT OK" \
+    "!isolation broken" \
+    "!FAIL" \
     "!KERNEL PANIC"
 
 run_case panic nonzero selftest-panic \

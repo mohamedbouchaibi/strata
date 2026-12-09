@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = ["kernel", "kcore"]
+# User programs are a separate workspace built by kernel/build.rs.
+exclude = ["user"]
 
 [workspace.package]
 version = "0.1.0"

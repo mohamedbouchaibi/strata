@@ -54,15 +54,34 @@ platform          OpenSBI, QEMU virt: UART, CLINT/PLIC, VirtIO block/net/gpu/inp
 - Lock order: heap, then frames. Console is a leaf. All kernel locks mask
   interrupts while held.
 
-User address spaces (Phase 3) will be placed in ranges that do not overlap
-kernel mappings; whether to move the kernel to the upper half instead is open.
+## Processes (current)
+
+- User space is `[0x20_0000_0000, 0x40_0000_0000)` (Sv39 root slots 128..256).
+  Each process has its own root table; slots 0..128 are copied from the
+  kernel's root, so kernel mappings (all without U) are shared, and slots
+  128..256 are private. The kernel asserts at boot that nothing it maps
+  reaches the user range.
+- Each process has one thread with a 64 KiB kernel stack slot (guard page
+  unmapped in the shared kernel tables).
+- `sscratch` is 0 in S-mode and points at the running process's saved user
+  registers in U-mode; the trap entry uses it to tell the two apart.
+- The scheduler loop runs on the boot stack (xv6 style). A process thread
+  returns to it on yield, timer preemption, exit or fault. The scheduler
+  switches `satp` into the process before running it and back to the kernel
+  table afterwards, so a finished process's tables can be freed.
+- The kernel runs with interrupts masked; timer preemption happens only in
+  user mode.
+- The kernel reads user memory by walking the process page table and using
+  the identity map of the backing frame. It never dereferences user virtual
+  addresses and never sets `sstatus.SUM`.
 
 ## Kernel source layout
 
 ```
-kernel/src/arch/riscv64/   entry, trap vectors, context switch (Phase 3)
-kernel/src/                memory, platform, trap dispatch, sync
-kcore/src/                 pure logic: fdt, frame allocator, heap, sv39
+kernel/src/arch/riscv64/   entry, trap vectors, context switch
+kernel/src/                memory, platform, traps, processes, syscalls
+kcore/src/                 pure logic: fdt, frame allocator, heap, sv39, elf, abi
+user/                      user runtime and programs
 ```
 
 ## Boot (current)
@@ -72,4 +91,5 @@ kcore/src/                 pure logic: fdt, frame allocator, heap, sv39
 3. `_start` sets `gp`, `sp`, zeroes `.bss`, calls `kmain`.
 4. `kmain` installs `stvec`, parses the DTB (console via SBI until then),
    switches the console to the UART, sets up frames, builds the page table and
-   writes `satp`, runs self-tests, and powers off.
+   writes `satp`, runs self-tests, runs the embedded user programs to
+   completion, checks for leaked frames, and powers off.

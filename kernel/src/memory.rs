@@ -7,12 +7,14 @@
 use crate::println;
 use crate::sync::IrqSpinLock;
 use core::alloc::{GlobalAlloc, Layout};
+use kcore::abi::{USER_BASE, USER_ROOT_SLOTS};
 use kcore::fdt::Platform;
 use kcore::frame::{self, FrameAllocator};
 use kcore::heap::{FrameSource, Heap, HeapStats};
-use kcore::sv39::{PageTable, TableMemory, PTE_G, PTE_R, PTE_W, PTE_X};
+use kcore::sv39::{MapError, PageTable, TableMemory, PTE_G, PTE_R, PTE_U, PTE_W, PTE_X};
 use kcore::{align_down, align_up, Region, PAGE_SIZE};
 
+// Lock order, outermost first: HEAP, KERNEL_PT, FRAMES.
 pub static FRAMES: IrqSpinLock<Option<FrameAllocator<'static>>> = IrqSpinLock::new(None);
 static KERNEL_PT: IrqSpinLock<Option<PageTable>> = IrqSpinLock::new(None);
 
@@ -182,6 +184,21 @@ pub fn init_paging(p: &Platform) {
             PTE_R | PTE_W,
         );
     }
+    // The user range must stay free of kernel mappings: processes share the
+    // kernel's root slots below it and own the slots above.
+    let highest = p
+        .memory
+        .as_slice()
+        .iter()
+        .chain(p.uart.iter())
+        .chain(p.test_device.iter())
+        .map(|r| r.end() as usize)
+        .max()
+        .unwrap();
+    assert!(
+        highest <= USER_BASE,
+        "kernel mapping at {highest:#x} overlaps the user range"
+    );
 
     let tables = free_before - FRAMES.lock().as_ref().unwrap().free_count();
     let satp = pt.satp(0);
@@ -206,6 +223,117 @@ pub fn translate(va: usize) -> Option<(usize, u64)> {
         .lock()
         .as_ref()?
         .translate(&mut IdentityTables, va)
+}
+
+pub fn alloc_zeroed_frame() -> Option<usize> {
+    IdentityTables.alloc_table()
+}
+
+pub fn free_frame(pa: usize) {
+    FRAMES
+        .lock()
+        .as_mut()
+        .expect("frame allocator")
+        .free(pa)
+        .unwrap_or_else(|e| panic!("free frame {pa:#x}: {e:?}"));
+}
+
+fn sfence_all() {
+    // SAFETY: flushing the TLB has no memory effects beyond consistency.
+    unsafe { core::arch::asm!("sfence.vma zero, zero") };
+}
+
+/// Size and alignment of a kernel stack slot: 4 KiB guard + 60 KiB stack.
+pub const KERNEL_STACK_SLOT: usize = 64 * 1024;
+const KERNEL_STACK_FRAMES: usize = KERNEL_STACK_SLOT / PAGE_SIZE;
+
+/// Allocates a kernel stack slot and unmaps its guard page. Returns the slot
+/// base; the stack top is `base + KERNEL_STACK_SLOT`.
+pub fn alloc_kernel_stack() -> Option<usize> {
+    let mut kpt = KERNEL_PT.lock();
+    let base = FRAMES
+        .lock()
+        .as_mut()?
+        .alloc_contiguous_aligned(KERNEL_STACK_FRAMES, KERNEL_STACK_FRAMES)?;
+    kpt.as_mut()?
+        .unmap(&mut IdentityTables, base)
+        .unwrap_or_else(|e| panic!("unmap kernel stack guard {base:#x}: {e:?}"));
+    sfence_all();
+    Some(base)
+}
+
+pub fn free_kernel_stack(base: usize) {
+    let mut kpt = KERNEL_PT.lock();
+    kpt.as_mut()
+        .expect("kernel page table")
+        .map(&mut IdentityTables, base, base, PTE_R | PTE_W | PTE_G)
+        .unwrap_or_else(|e| panic!("remap kernel stack guard {base:#x}: {e:?}"));
+    sfence_all();
+    FRAMES
+        .lock()
+        .as_mut()
+        .expect("frame allocator")
+        .free_contiguous(base, KERNEL_STACK_FRAMES)
+        .unwrap_or_else(|e| panic!("free kernel stack {base:#x}: {e:?}"));
+}
+
+fn write_satp(satp: u64) {
+    // SAFETY: every table passed here maps the kernel identically (shared root
+    // slots), so execution continues at the same addresses.
+    unsafe { core::arch::asm!("csrw satp, {}", "sfence.vma zero, zero", in(reg) satp) };
+}
+
+/// Switches to a process's address space. No ASIDs are used, so this flushes
+/// the whole TLB.
+pub fn activate(pt: &PageTable) {
+    write_satp(pt.satp(0));
+}
+
+/// Switches back to the kernel's own page table.
+pub fn activate_kernel() {
+    let satp = KERNEL_PT
+        .lock()
+        .as_ref()
+        .expect("kernel page table")
+        .satp(0);
+    write_satp(satp);
+}
+
+/// A fresh process page table sharing the kernel's root slots.
+pub fn new_user_page_table() -> Option<PageTable> {
+    let kpt = KERNEL_PT.lock();
+    PageTable::new_sharing(&mut IdentityTables, kpt.as_ref()?, 0..USER_ROOT_SLOTS.start).ok()
+}
+
+pub fn map_user(pt: &mut PageTable, va: usize, pa: usize, flags: u64) -> Result<(), MapError> {
+    assert!(
+        flags & PTE_U != 0 && USER_ROOT_SLOTS.contains(&(va >> 30)),
+        "not a user mapping"
+    );
+    pt.map(&mut IdentityTables, va, pa, flags)
+}
+
+pub fn translate_in(pt: &PageTable, va: usize) -> Option<(usize, u64)> {
+    pt.translate(&mut IdentityTables, va)
+}
+
+/// Frees every user page, every user page-table page and the root.
+pub fn destroy_user_page_table(mut pt: PageTable) {
+    let mut frames = FRAMES.lock();
+    let fa = frames.as_mut().expect("frame allocator");
+    pt.teardown(&mut IdentityTables, USER_ROOT_SLOTS, |pa, _| {
+        fa.free(pa)
+            .unwrap_or_else(|e| panic!("free user frame {pa:#x}: {e:?}"))
+    });
+    fa.free(pt.root())
+        .unwrap_or_else(|e| panic!("free root {:#x}: {e:?}", pt.root()));
+    drop(frames);
+    // Stale user translations for this ASID-less table must not survive.
+    sfence_all();
+}
+
+pub fn free_frame_count() -> usize {
+    FRAMES.lock().as_ref().map_or(0, |fa| fa.free_count())
 }
 
 struct KernelFrames;

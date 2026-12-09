@@ -81,15 +81,43 @@ Known limitations, carried forward:
 - PLIC is discovered but not mapped or used.
 - Single hart; firmware version still not pinned.
 
-## Phase 3: Processes, scheduling, ELF loading, syscall ABI. **not started**
+## Phase 3: Processes, scheduling, ELF loading, syscall ABI. **done** (2026-12-10)
 
-- [ ] Decide user/kernel address-space split (identity-mapped kernel vs higher half).
-- [ ] Per-process Sv39 address space; user pages U, kernel pages not.
-- [ ] Trap path switches to a per-thread kernel stack via `sscratch`.
-- [ ] ELF64 loader for statically linked user programs embedded in the image.
-- [ ] Documented syscall ABI; user pointers validated, never trusted.
-- [ ] Preemptive round-robin scheduler on the timer tick.
-- [ ] A faulting process is terminated; kernel and other processes continue.
+- [x] Address-space split decided: kernel stays identity-mapped below
+      `0x20_0000_0000`; user space is `[0x20_0000_0000, 0x40_0000_0000)`, Sv39
+      root slots 128..256. Asserted at boot.
+- [x] Per-process Sv39 root sharing the kernel's slots 0..128; user pages U,
+      kernel pages not. A user load from kernel text faults.
+- [x] Trap path distinguishes U/S traps via `sscratch` and runs user traps on a
+      per-process 64 KiB kernel stack slot with an unmapped guard page.
+- [x] ELF64 loader for static executables embedded in the image (built from
+      `user/` by `kernel/build.rs`). Validation in `kcore::elf`, host-tested
+      including a corruption sweep.
+- [x] Documented syscall ABI (`docs/abi.md`); user buffers validated against
+      the process page table and read through the kernel identity map. Bad
+      pointers, wrapping lengths and unknown numbers return errors (tested by
+      `syscall-check`).
+- [x] Preemptive round-robin on the 10 ms timer tick. Tested: `hog` spins
+      300 ms without yielding, and the other programs finish before it.
+- [x] Faulting processes (kernel read, null write, privileged CSR) are killed
+      with the cause reported; the rest run to completion.
+- [x] All frames are returned after every process exits (checked at boot).
+
+Verified locally on macOS arm64. CI not yet run.
+
+Known limitations, carried forward:
+
+- No ASIDs: every switch writes `satp` and flushes the whole TLB.
+- One thread per process; no blocking, sleeping or process creation from
+  userspace; programs are fixed at build time.
+- Kernel and user code are soft-float; FP state is never saved. Adding FP
+  requires saving `f` registers and `fcsr` on switch.
+- The kernel is not preemptible and runs with interrupts masked; a long
+  syscall delays every other process.
+- Kernel-stack overflow detection inside a process thread uses the same slot
+  check as the boot stack but has no dedicated test.
+- `console_write` holds the console lock for up to 64 KiB of polled output.
+- The kernel image embeds user binaries, so it grows with them.
 
 ## Phase 4: Capabilities, IPC, userspace services. **not started**
 

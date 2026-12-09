@@ -8,11 +8,12 @@ desktop) built on a capability microkernel. Its distinguishing features
 programs, resource inspection) rest on an explicit resource model, but nothing
 in normal use requires knowing that model.
 
-Current state: **Phase 2 of [ROADMAP.md](ROADMAP.md) complete**. The kernel
-boots under OpenSBI in S-mode, discovers RAM and devices from the device tree,
-manages physical frames, runs with Sv39 paging (W^X kernel image, guard page
-under the kernel stack) and has a heap. It runs boot self-tests and powers off.
-There are no user processes, no filesystem and no shell yet. See [docs/architecture.md](docs/architecture.md) for the intended
+Current state: **Phase 3 of [ROADMAP.md](ROADMAP.md) complete**. The kernel
+boots under OpenSBI, discovers the machine from the device tree, runs with
+Sv39 paging, and runs isolated user processes loaded from ELF images, with
+preemptive scheduling and a small syscall ABI ([docs/abi.md](docs/abi.md)). At
+boot it runs a fixed set of test programs, reports how each ended, checks that
+no memory leaked, and powers off. There is no IPC, filesystem or shell yet. See [docs/architecture.md](docs/architecture.md) for the intended
 structure and [docs/spec/resource-model.md](docs/spec/resource-model.md) for the
 resource model (specification only; implementation is Phase 8).
 
@@ -28,7 +29,7 @@ Homebrew's `rustup` is keg-only. Put it on `PATH` (for example in `~/.zshrc`):
 export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"
 ```
 
-The toolchain (Rust 1.100.1, `riscv64gc-unknown-none-elf`, rustfmt, clippy) is
+The toolchain (Rust 1.100.1, `riscv64imac-unknown-none-elf`, rustfmt, clippy) is
 pinned in `rust-toolchain.toml` and installed automatically on first `cargo`
 invocation. Linux works the same way with `qemu-system-misc` and `opensbi`
 from the distribution.
@@ -38,7 +39,7 @@ Tested with: QEMU 11.1.4 (bundled OpenSBI v1.8.1, SBI 3.0), macOS 26.2, arm64.
 ## Build, run, test
 
 ```bash
-cargo build                 # kernel ELF in target/riscv64gc-unknown-none-elf/debug/
+cargo build                 # kernel ELF in target/riscv64imac-unknown-none-elf/debug/
 cargo run                   # boot in QEMU (exit with Ctrl-A then X)
 tools/host-test.sh          # unit tests for kcore, on the host
 tools/smoke-test.sh         # QEMU integration tests, see below
@@ -51,8 +52,10 @@ qemu-system-riscv64 -machine virt -cpu rv64 -smp 1 -m 128M -nographic -bios defa
 ```
 
 `tools/smoke-test.sh` boots several builds of the kernel, each under a
-wall-clock timeout. The default build must pass every boot self-test and exit
-0. Each `selftest-*` feature build injects one failure and must panic with the
+wall-clock timeout. The default build must pass every boot self-test, run the
+user programs with the expected outcome for each (including the faulting ones
+being killed and `hello` finishing before the CPU-bound `hog`), leak no frames,
+and exit 0. Each `selftest-*` feature build injects one failure and must panic with the
 expected cause and exit 1:
 
 | case              | feature                    | expected panic cause                      |
@@ -83,14 +86,23 @@ kernel/
   src/timer.rs              periodic supervisor timer
   src/sync.rs               interrupt-masking spinlock
   src/selftest.rs           boot self-tests and injected failures
+  src/process.rs            processes, scheduler, ELF loading, user traps
+  src/syscall.rs            syscall dispatch, user buffer validation
+  src/programs.rs           embedded user programs and the boot run
+  build.rs                  links the kernel; builds user/ and embeds it
 kcore/                      hardware-independent logic, unit-tested on the host
   src/fdt.rs                device tree parser
   src/frame.rs              physical frame allocator
   src/heap.rs               size-class heap
   src/sv39.rs               Sv39 page tables
+  src/elf.rs                ELF64 executable validation
+  src/abi.rs                syscall numbers, errors, user address range
+user/                       user programs (separate workspace, riscv64imac)
+  src/lib.rs                ulib: syscalls, println, entry, panic
+  src/bin/                  hello, hog, fault-*, syscall-check
   tests/fixtures/           DTB dumped from QEMU virt
 tools/                      QEMU runner, smoke test, host test
-docs/                       architecture, resource model specification
+docs/                       architecture, ABI, resource model specification
 ```
 
 ## Dependencies

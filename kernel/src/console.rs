@@ -47,6 +47,29 @@ impl Write for Uart {
 
 static LOCK: crate::sync::IrqSpinLock<()> = crate::sync::IrqSpinLock::new(());
 
+/// Exclusive access to the console for a multi-part write.
+pub struct Console {
+    _guard: crate::sync::Guard<'static, ()>,
+}
+
+impl Console {
+    /// Writes raw bytes, translating `\n` to `\r\n`.
+    pub fn write_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if b == b'\n' {
+                Uart.put_byte(b'\r');
+            }
+            Uart.put_byte(b);
+        }
+    }
+}
+
+pub fn lock() -> Console {
+    Console {
+        _guard: LOCK.lock(),
+    }
+}
+
 /// Prints with the console lock held and supervisor interrupts masked, so a
 /// trap handler can never spin on a lock held by the code it interrupted.
 pub fn print(args: fmt::Arguments) {

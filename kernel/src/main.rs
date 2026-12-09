@@ -6,9 +6,12 @@ extern crate alloc;
 mod console;
 mod memory;
 mod platform;
+mod process;
+mod programs;
 mod sbi;
 mod selftest;
 mod sync;
+mod syscall;
 mod timer;
 mod trap;
 
@@ -67,6 +70,7 @@ extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
 
     selftest::run();
     selftest::run_negative();
+    programs::run_boot_programs();
 
     println!("STRATA BOOT OK");
     sbi::shutdown(false)

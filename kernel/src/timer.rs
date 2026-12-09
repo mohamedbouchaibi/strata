@@ -31,6 +31,11 @@ pub fn now() -> u64 {
     t
 }
 
+/// Microseconds since the time CSR started counting (machine reset).
+pub fn uptime_us() -> u64 {
+    (now() as u128 * 1_000_000 / timebase_hz() as u128) as u64
+}
+
 pub fn ticks() -> u64 {
     TICKS.load(Ordering::Relaxed)
 }

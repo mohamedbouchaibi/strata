@@ -143,19 +143,31 @@ impl<'a> FrameAllocator<'a> {
 
     /// First-fit allocation of `n` physically contiguous frames.
     pub fn alloc_contiguous(&mut self, n: usize) -> Option<usize> {
-        if n == 0 || n > self.free {
+        self.alloc_contiguous_aligned(n, 1)
+    }
+
+    /// First-fit allocation of `n` contiguous frames whose first frame's
+    /// physical address is a multiple of `align` frames (a power of two).
+    pub fn alloc_contiguous_aligned(&mut self, n: usize, align: usize) -> Option<usize> {
+        if n == 0 || n > self.free || !align.is_power_of_two() {
             return None;
         }
-        let mut run = 0;
-        for i in 0..self.frames {
-            run = if self.is_free(i) { run + 1 } else { 0 };
-            if run == n {
-                let first = i + 1 - n;
-                for j in first..=i {
-                    set(self.used, j, true);
+        let align_bytes = align * PAGE_SIZE;
+        let mut first = (crate::align_up(self.base, align_bytes) - self.base) / PAGE_SIZE;
+        while first + n <= self.frames {
+            match (first..first + n).find(|&i| !self.is_free(i)) {
+                None => {
+                    for j in first..first + n {
+                        set(self.used, j, true);
+                    }
+                    self.free -= n;
+                    return Some(self.base + first * PAGE_SIZE);
                 }
-                self.free -= n;
-                return Some(self.base + first * PAGE_SIZE);
+                // Skip past the busy frame, to the next aligned candidate.
+                Some(busy) => {
+                    first = crate::align_up(busy + 1 + self.base / PAGE_SIZE, align)
+                        - self.base / PAGE_SIZE
+                }
             }
         }
         None
@@ -353,6 +365,30 @@ mod tests {
             fa.free_contiguous(BASE, 3).unwrap();
             assert_eq!(fa.free_count(), 4);
         });
+    }
+
+    #[test]
+    fn contiguous_aligned() {
+        with(64, |fa| {
+            fa.add_free(BASE, BASE + 64 * P);
+            assert_eq!(fa.alloc_contiguous_aligned(4, 3), None, "non power of two");
+            fa.reserve(BASE + 17 * P, BASE + 18 * P);
+            let a = fa.alloc().unwrap(); // frame 0
+            assert_eq!(a, BASE);
+            // Frame 0 busy and frame 17 reserved: first 16-aligned run of 16 is at 32.
+            assert_eq!(fa.alloc_contiguous_aligned(16, 16), Some(BASE + 32 * P));
+            assert_eq!(fa.alloc_contiguous_aligned(16, 16), Some(BASE + 48 * P));
+            assert_eq!(fa.alloc_contiguous_aligned(16, 16), None);
+            assert_eq!(fa.alloc_contiguous_aligned(8, 8), Some(BASE + 8 * P));
+        });
+        // Base not aligned to the request: candidates are aligned in physical
+        // address terms, not relative to the base.
+        let mut storage = vec![0u64; storage_words(64)];
+        let mut fa = FrameAllocator::new(BASE + 3 * P, 64, &mut storage).unwrap();
+        fa.add_free(BASE, BASE + 100 * P);
+        let pa = fa.alloc_contiguous_aligned(4, 4).unwrap();
+        assert_eq!(pa, BASE + 4 * P);
+        assert_eq!(pa % (4 * P), 0);
     }
 
     /// Random alloc/free sequence checked against a set-based model.

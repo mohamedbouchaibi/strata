@@ -9,6 +9,7 @@
 //! so hardware without A/D updating does not fault on first access.
 
 use crate::PAGE_SIZE;
+use core::ops::Range;
 
 pub const PTE_V: u64 = 1 << 0;
 pub const PTE_R: u64 = 1 << 1;
@@ -85,6 +86,65 @@ impl PageTable {
 
     pub fn root(&self) -> usize {
         self.root
+    }
+
+    /// A new table whose root entries in `shared` slots are copied from
+    /// `parent`, so those subtrees (and later changes to them) are shared.
+    pub fn new_sharing(
+        mem: &mut impl TableMemory,
+        parent: &PageTable,
+        shared: Range<usize>,
+    ) -> Result<Self, MapError> {
+        let pt = Self::new(mem)?;
+        for i in shared {
+            let pte = unsafe { Self::entry(mem, parent.root, i).read_volatile() };
+            // SAFETY: both tables are live 512-entry tables; i < 512.
+            unsafe { Self::entry(mem, pt.root, i).write_volatile(pte) };
+        }
+        Ok(pt)
+    }
+
+    /// Frees everything reachable from root `slots`: calls `free(pa, false)`
+    /// for each 4 KiB leaf page and `free(pa, true)` for each intermediate
+    /// table, then clears those root entries. The root table itself is not
+    /// freed. Superpage leaves are reported as their base address and are a
+    /// caller error in practice (this module never creates them).
+    pub fn teardown(
+        &mut self,
+        mem: &mut impl TableMemory,
+        slots: Range<usize>,
+        mut free: impl FnMut(usize, bool),
+    ) {
+        for i in slots {
+            let root_e = Self::entry(mem, self.root, i);
+            // SAFETY: e points into a live page table.
+            let pte = unsafe { root_e.read_volatile() };
+            if pte & PTE_V != 0 {
+                Self::teardown_table(mem, pte, 2, &mut free);
+                unsafe { root_e.write_volatile(0) };
+            }
+        }
+    }
+
+    fn teardown_table(
+        mem: &mut impl TableMemory,
+        pte: u64,
+        level: usize,
+        free: &mut impl FnMut(usize, bool),
+    ) {
+        let pa = pte_pa(pte);
+        if is_leaf(pte) || level == 0 {
+            free(pa, false);
+            return;
+        }
+        for j in 0..ENTRIES {
+            // SAFETY: pa is a live intermediate table.
+            let child = unsafe { Self::entry(mem, pa, j).read_volatile() };
+            if child & PTE_V != 0 {
+                Self::teardown_table(mem, child, level - 1, free);
+            }
+        }
+        free(pa, true);
     }
 
     pub fn satp(&self, asid: u16) -> u64 {
@@ -381,6 +441,51 @@ mod tests {
         assert_eq!(pt.translate(&mut m, start + n * PAGE_SIZE), None);
         // 1 root + 1 L1 + 5 L0 tables (the range touches 5 distinct 2 MiB regions).
         assert_eq!(m.tables.len(), 7);
+    }
+
+    #[test]
+    fn sharing_and_teardown() {
+        let mut m = HostTables::new(64);
+        let mut kernel = PageTable::new(&mut m).unwrap();
+        kernel
+            .map(&mut m, 0x8020_0000, 0x8020_0000, PTE_R | PTE_X)
+            .unwrap();
+        let mut user = PageTable::new_sharing(&mut m, &kernel, 0..128).unwrap();
+        // Shared kernel mapping visible; later kernel changes visible too.
+        assert!(user.translate(&mut m, 0x8020_0000).is_some());
+        kernel.map(&mut m, 0x8020_1000, 0x8020_1000, PTE_R).unwrap();
+        assert!(user.translate(&mut m, 0x8020_1000).is_some());
+        // User mappings are private.
+        let ua = 0x20_0000_0000;
+        for i in 0..3 {
+            user.map(
+                &mut m,
+                ua + i * PAGE_SIZE,
+                0x9000_0000 + i * PAGE_SIZE,
+                RW | PTE_U,
+            )
+            .unwrap();
+        }
+        user.map(&mut m, ua + 0x4000_0000, 0x9100_0000, PTE_R | PTE_U)
+            .unwrap();
+        assert_eq!(kernel.translate(&mut m, ua), None);
+        let mut leaves = Vec::new();
+        let mut tables = 0;
+        user.teardown(&mut m, 128..256, |pa, is_table| {
+            if is_table {
+                tables += 1
+            } else {
+                leaves.push(pa)
+            }
+        });
+        leaves.sort();
+        assert_eq!(leaves, [0x9000_0000, 0x9000_1000, 0x9000_2000, 0x9100_0000]);
+        // The two VAs are 1 GiB apart, so two root slots: 2 L1 + 2 L0 tables.
+        assert_eq!(tables, 4);
+        assert_eq!(user.translate(&mut m, ua), None);
+        // Kernel side untouched.
+        assert!(user.translate(&mut m, 0x8020_0000).is_some());
+        assert!(kernel.translate(&mut m, 0x8020_1000).is_some());
     }
 
     #[test]

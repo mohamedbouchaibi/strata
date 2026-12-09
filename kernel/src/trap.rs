@@ -113,7 +113,7 @@ extern "C" fn kernel_stack_overflow(sepc: usize, stval: usize, sp: usize) -> ! {
     );
 }
 
-fn exception_name(code: usize) -> &'static str {
+pub fn exception_name(code: usize) -> &'static str {
     match code {
         0 => "instruction address misaligned",
         1 => "instruction access fault",

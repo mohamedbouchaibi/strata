@@ -12,6 +12,10 @@ jobs:
       - name: Install pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - run: cargo fmt --check
+      - run: cargo fmt --check --manifest-path user/Cargo.toml
+      - name: clippy (user programs)
+        working-directory: user
+        run: cargo clippy --release --target riscv64imac-unknown-none-elf --target-dir ../target/user -- -D warnings
       - name: clippy (kcore, host and riscv)
         run: |
           host=$(rustc -vV | sed -n 's/^host: //p')

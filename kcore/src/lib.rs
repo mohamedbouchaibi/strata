@@ -7,6 +7,8 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod abi;
+pub mod elf;
 pub mod fdt;
 pub mod frame;
 pub mod heap;
