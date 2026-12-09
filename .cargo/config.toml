@@ -1,0 +1,8 @@
+# The kernel is the only crate for now, so the bare-metal target is the default.
+# When the host-testable semantics crate lands (Phase 8) this moves to explicit
+# --target flags.
+[build]
+target = "riscv64gc-unknown-none-elf"
+
+[target.riscv64gc-unknown-none-elf]
+runner = "tools/qemu-run.sh"
