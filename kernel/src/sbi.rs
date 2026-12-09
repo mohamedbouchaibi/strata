@@ -1,10 +1,19 @@
 //! Minimal SBI client (SBI v0.2+ calling convention).
 
 use core::arch::asm;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 const EXT_BASE: usize = 0x10;
 const EXT_TIME: usize = 0x5449_4D45;
 const EXT_SRST: usize = 0x5352_5354;
+const EXT_DBCN: usize = 0x4442_434E;
+
+/// Base of QEMU's sifive_test device, from the device tree; 0 if absent.
+static TEST_DEVICE: AtomicUsize = AtomicUsize::new(0);
+
+pub fn set_test_device(base: usize) {
+    TEST_DEVICE.store(base, Ordering::Relaxed);
+}
 
 struct SbiRet {
     error: isize,
@@ -55,6 +64,12 @@ pub fn has_srst() -> bool {
     probe_extension(EXT_SRST)
 }
 
+/// SBI debug console (DBCN, SBI 2.0+). Used for output before the UART is
+/// known from the device tree.
+pub fn debug_console_write_byte(b: u8) {
+    call(EXT_DBCN, 2, b as usize, 0);
+}
+
 /// Programs the next supervisor timer interrupt and clears any pending one.
 pub fn set_timer(stime: u64) {
     call(EXT_TIME, 0, stime as usize, 0);
@@ -62,20 +77,19 @@ pub fn set_timer(stime: u64) {
 
 /// Powers off the machine.
 ///
-/// On failure the kernel first writes FINISHER_FAIL to QEMU virt's sifive_test
-/// device, which makes QEMU exit with status 1. SBI SRST alone is not enough:
-/// OpenSBI 1.8 on virt powers off through syscon-poweroff, which discards the
-/// failure reason and exits 0. This is QEMU-virt specific; on other platforms
-/// the address must come from the device tree (not yet parsed).
+/// On failure the kernel first writes FINISHER_FAIL to QEMU's sifive_test
+/// device (if the device tree has one), which makes QEMU exit with status 1.
+/// SBI SRST alone is not enough: OpenSBI 1.8 on virt powers off through
+/// syscon-poweroff, which discards the failure reason and exits 0.
 pub fn shutdown(failure: bool) -> ! {
-    if failure {
-        const SIFIVE_TEST: usize = 0x10_0000;
+    let test = TEST_DEVICE.load(Ordering::Relaxed);
+    if failure && test != 0 {
         const FINISHER_FAIL: u32 = 0x3333;
         const EXIT_CODE: u32 = 1;
-        // SAFETY: QEMU virt maps the sifive_test device here and OpenSBI's
-        // PMP grants S-mode write access. The write does not return on QEMU.
+        // SAFETY: the device tree places a sifive,test0 device here; it is
+        // identity-mapped (or paging is off). The write does not return on QEMU.
         unsafe {
-            core::ptr::write_volatile(SIFIVE_TEST as *mut u32, FINISHER_FAIL | (EXIT_CODE << 16));
+            core::ptr::write_volatile(test as *mut u32, FINISHER_FAIL | (EXIT_CODE << 16));
         }
     }
     const RESET_TYPE_SHUTDOWN: usize = 0;

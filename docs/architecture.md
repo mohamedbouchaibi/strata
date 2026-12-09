@@ -38,20 +38,38 @@ platform          OpenSBI, QEMU virt: UART, CLINT/PLIC, VirtIO block/net/gpu/inp
 - **Reuse above the kernel.** Toolchains, TCP/IP, cryptography, fonts,
   compression and a browser engine are ported, not rewritten.
 
-## Kernel source layout (target)
+## Kernel memory (current)
+
+- RAM is identity-mapped (VA = PA) with 4 KiB pages, global, supervisor-only.
+  Kernel text is R+X, rodata R, everything else R+W; no page is W+X.
+- Firmware memory below the kernel and device-tree reserved regions are not
+  mapped. Only the UART and test device MMIO are mapped.
+- Physical frames: a two-bitmap allocator (`managed`, `used`) stored just after
+  the kernel image. Double free and freeing reserved frames are detected.
+- Heap: power-of-two size classes 16..2048 B carved from frames; larger
+  requests take contiguous frames directly.
+- Kernel stacks live in 64 KiB-aligned slots with an unmapped guard page at
+  the bottom. The trap entry checks `sp` against the slot and, on overflow,
+  switches to an emergency stack to report it.
+- Lock order: heap, then frames. Console is a leaf. All kernel locks mask
+  interrupts while held.
+
+User address spaces (Phase 3) will be placed in ranges that do not overlap
+kernel mappings; whether to move the kernel to the upper half instead is open.
+
+## Kernel source layout
 
 ```
-kernel/src/arch/riscv64/   entry, trap vectors, context switch, Sv39 specifics
-kernel/src/                architecture-independent: memory, sched, ipc, cap
+kernel/src/arch/riscv64/   entry, trap vectors, context switch (Phase 3)
+kernel/src/                memory, platform, trap dispatch, sync
+kcore/src/                 pure logic: fdt, frame allocator, heap, sv39
 ```
-
-Hardware addresses are currently hardcoded for QEMU virt; Phase 2 moves them to
-device-tree discovery.
 
 ## Boot (current)
 
 1. QEMU loads OpenSBI at 0x80000000 and the kernel ELF at 0x80200000.
 2. OpenSBI enters `_start` in S-mode with a0 = hart id, a1 = DTB address.
-3. `_start` sets `gp`, `sp` (64 KiB stack), zeroes `.bss`, calls `kmain`.
-4. `kmain` prints the banner, installs `stvec`, runs trap and timer self-tests,
-   and powers off through SBI SRST (or QEMU's `sifive_test` device on failure).
+3. `_start` sets `gp`, `sp`, zeroes `.bss`, calls `kmain`.
+4. `kmain` installs `stvec`, parses the DTB (console via SBI until then),
+   switches the console to the UART, sets up frames, builds the page table and
+   writes `satp`, runs self-tests, and powers off.

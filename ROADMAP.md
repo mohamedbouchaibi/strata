@@ -20,6 +20,8 @@ Status key: **done**, **in progress**, **not started**.
 
 ## Phase 1: Boot, UART, panic, traps. **done** (2026-12-09)
 
+Phase 2 resolved the hardcoded addresses and the missing stack guard below.
+
 - [x] Kernel ELF links at 0x80200000 and is entered by OpenSBI in S-mode.
 - [x] Assembly entry sets `gp` and `sp`, zeroes `.bss`, passes hart id and DTB
       address to Rust.
@@ -43,20 +45,45 @@ Known limitations, carried forward:
 - Single hart (`-smp 1`).
 - Firmware version is whatever QEMU bundles; not pinned.
 
-## Phase 2: Physical and virtual memory. **not started**
+## Phase 2: Physical and virtual memory. **done** (2026-12-09)
 
-- [ ] Parse the DTB for RAM ranges, UART base, timebase, PLIC; remove Phase 1
-      hardcoded values.
-- [ ] Physical frame allocator over usable RAM, excluding firmware, kernel and
-      DTB. A frame is never handed out twice without a free; double free panics.
-- [ ] Kernel heap (`alloc`) on top of the frame allocator.
-- [ ] Sv39 kernel page tables with W^X (text R+X, rodata R, data/bss R+W).
-- [ ] Guard page under each kernel stack; overflow faults. Tested.
-- [ ] Negative tests: write to text, execute from data, touch unmapped memory.
-- [ ] Host-side unit tests for allocator bookkeeping.
+- [x] Parse the DTB for RAM, reserved regions, UART, test device, PLIC and
+      timebase; Phase 1's hardcoded UART, test device and timebase removed.
+      Before the UART is known, output goes through the SBI debug console.
+- [x] Physical frame allocator over all RAM, excluding firmware, kernel image,
+      its own bitmaps, the DTB and reserved regions. Double free and freeing an
+      unmanaged frame are detected (host tests + boot self-test).
+- [x] Kernel heap (`alloc`) on top of the frame allocator.
+- [x] Sv39 kernel page table with W^X; text R+X, rodata R, data/bss/stack R+W.
+- [x] Guard page under the kernel stack; overflow is detected and reported.
+- [x] Negative QEMU tests: write to text, execute from data, load from an
+      unmapped page, stack overflow. Each produces the expected fault.
+- [x] Host unit tests (30) for the DTB parser, frame allocator, heap and page
+      tables, including a single-byte-corruption sweep of the DTB parser and
+      randomised model-checked sequences for the allocators.
+
+Verified locally on macOS arm64 (QEMU 11.1.4, OpenSBI v1.8.1). CI not yet run.
+
+Known limitations, carried forward:
+
+- 4 KiB pages only: 128 MiB of RAM costs 67 page-table frames. Superpages later.
+- Identity map. User address-space placement is decided in Phase 3.
+- Size-class frames are never returned by the heap; alignment above 4 KiB is
+  refused.
+- Device-tree `ranges` translation is not applied (buses assumed 1:1, true on
+  QEMU virt). DTBs over 1 MiB are refused.
+- RAM below the kernel in its region is assumed to be firmware.
+- Stack overflow detection relies on the 64 KiB slot layout and on `sscratch`;
+  Phase 3's user trap path must preserve both. A single frame larger than
+  4 KiB can step over the guard page. The emergency stack has no guard.
+- Frame allocation is a linear bitmap scan.
+- Page-table pages are never freed (`unmap` leaves intermediate tables).
+- PLIC is discovered but not mapped or used.
+- Single hart; firmware version still not pinned.
 
 ## Phase 3: Processes, scheduling, ELF loading, syscall ABI. **not started**
 
+- [ ] Decide user/kernel address-space split (identity-mapped kernel vs higher half).
 - [ ] Per-process Sv39 address space; user pages U, kernel pages not.
 - [ ] Trap path switches to a per-thread kernel stack via `sscratch`.
 - [ ] ELF64 loader for statically linked user programs embedded in the image.

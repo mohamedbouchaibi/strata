@@ -12,9 +12,29 @@ jobs:
       - name: Install pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - run: cargo fmt --check
-      - run: cargo clippy -- -D warnings
-      - run: cargo clippy --features selftest-panic -- -D warnings
-      - run: cargo clippy --features selftest-illegal-insn -- -D warnings
+      - name: clippy (kcore, host and riscv)
+        run: |
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          cargo clippy -p strata-kcore --target "$host" --all-targets -- -D warnings
+          cargo clippy -p strata-kcore -- -D warnings
+      - name: clippy (kernel, every selftest feature)
+        run: |
+          cargo clippy -p strata-kernel -- -D warnings
+          for f in $(sed -n 's/^\(selftest-[a-z-]*\) = \[\]$/\1/p' kernel/Cargo.toml); do
+            cargo clippy -p strata-kernel --features "$f" -- -D warnings
+          done
+
+  host-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - run: tools/host-test.sh
 
   qemu-smoke:
     strategy:

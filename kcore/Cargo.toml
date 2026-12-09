@@ -1,0 +1,11 @@
+[package]
+name = "strata-kcore"
+description = "Hardware-independent kernel logic, testable on the host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "kcore"
+
+[dependencies]

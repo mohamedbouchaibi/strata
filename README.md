@@ -8,10 +8,11 @@ desktop) built on a capability microkernel. Its distinguishing features
 programs, resource inspection) rest on an explicit resource model, but nothing
 in normal use requires knowing that model.
 
-Current state: **Phase 1 of [ROADMAP.md](ROADMAP.md)**. The kernel boots under
-OpenSBI in S-mode, writes to the UART, handles traps and timer interrupts, and
-powers off. There is no memory management, no processes, no filesystem and no
-shell yet. See [docs/architecture.md](docs/architecture.md) for the intended
+Current state: **Phase 2 of [ROADMAP.md](ROADMAP.md) complete**. The kernel
+boots under OpenSBI in S-mode, discovers RAM and devices from the device tree,
+manages physical frames, runs with Sv39 paging (W^X kernel image, guard page
+under the kernel stack) and has a heap. It runs boot self-tests and powers off.
+There are no user processes, no filesystem and no shell yet. See [docs/architecture.md](docs/architecture.md) for the intended
 structure and [docs/spec/resource-model.md](docs/spec/resource-model.md) for the
 resource model (specification only; implementation is Phase 8).
 
@@ -39,7 +40,8 @@ Tested with: QEMU 11.1.4 (bundled OpenSBI v1.8.1, SBI 3.0), macOS 26.2, arm64.
 ```bash
 cargo build                 # kernel ELF in target/riscv64gc-unknown-none-elf/debug/
 cargo run                   # boot in QEMU (exit with Ctrl-A then X)
-tools/smoke-test.sh         # QEMU integration test, see below
+tools/host-test.sh          # unit tests for kcore, on the host
+tools/smoke-test.sh         # QEMU integration tests, see below
 ```
 
 `cargo run` uses `tools/qemu-run.sh`, which runs:
@@ -48,14 +50,20 @@ tools/smoke-test.sh         # QEMU integration test, see below
 qemu-system-riscv64 -machine virt -cpu rv64 -smp 1 -m 128M -nographic -bios default -kernel <elf>
 ```
 
-`tools/smoke-test.sh` boots three builds of the kernel, each under a wall-clock
-timeout:
+`tools/smoke-test.sh` boots several builds of the kernel, each under a
+wall-clock timeout. The default build must pass every boot self-test and exit
+0. Each `selftest-*` feature build injects one failure and must panic with the
+expected cause and exit 1:
 
-| case           | build feature           | expected                                              |
-| -------------- | ----------------------- | ----------------------------------------------------- |
-| `boot`         | none                    | banner, trap and timer self-tests, `STRATA BOOT OK`, exit 0 |
-| `panic`        | `selftest-panic`        | `KERNEL PANIC` with the panic message, exit 1         |
-| `illegal-insn` | `selftest-illegal-insn` | `KERNEL PANIC: kernel fault: illegal instruction`, exit 1 |
+| case              | feature                    | expected panic cause                      |
+| ----------------- | -------------------------- | ----------------------------------------- |
+| `boot`            | none                       | none; `STRATA BOOT OK`, exit 0            |
+| `panic`           | `selftest-panic`           | the panic message                         |
+| `illegal-insn`    | `selftest-illegal-insn`    | illegal instruction                       |
+| `write-text`      | `selftest-write-text`      | store page fault (text is R+X)            |
+| `exec-data`       | `selftest-exec-data`       | instruction page fault (data is R+W)      |
+| `unmapped-access` | `selftest-unmapped-access` | load page fault at 0x1000                 |
+| `stack-overflow`  | `selftest-stack-overflow`  | kernel stack overflow (guard page)        |
 
 Logs go to `target/smoke/`.
 
@@ -63,22 +71,31 @@ Logs go to `target/smoke/`.
 
 ```
 kernel/
-  linker.ld                 load address 0x80200000, 64 KiB boot stack
+  linker.ld                 load address, section alignment, stack slot + guard
   src/arch/riscv64/entry.s  _start: gp, sp, zero .bss, call kmain
-  src/arch/riscv64/trap.s   trap entry/exit, 272-byte frame
+  src/arch/riscv64/trap.s   trap entry/exit, stack overflow check
   src/main.rs               kmain, panic handler
-  src/console.rs            polled NS16550A output
-  src/sbi.rs                SBI base/TIME/SRST calls, shutdown
+  src/platform.rs           device tree discovery
+  src/memory.rs             frame allocator setup, kernel page table, heap
+  src/console.rs            UART output (SBI console before the DTB is read)
+  src/sbi.rs                SBI calls, shutdown
   src/trap.rs               trap dispatch
   src/timer.rs              periodic supervisor timer
-  src/selftest.rs           boot-time trap and timer checks
-tools/                      QEMU runner and smoke test
-docs/spec/                  resource model and research hypotheses
+  src/sync.rs               interrupt-masking spinlock
+  src/selftest.rs           boot self-tests and injected failures
+kcore/                      hardware-independent logic, unit-tested on the host
+  src/fdt.rs                device tree parser
+  src/frame.rs              physical frame allocator
+  src/heap.rs               size-class heap
+  src/sv39.rs               Sv39 page tables
+  tests/fixtures/           DTB dumped from QEMU virt
+tools/                      QEMU runner, smoke test, host test
+docs/                       architecture, resource model specification
 ```
 
 ## Dependencies
 
-The kernel has no crate dependencies. External components: QEMU and its bundled
+The kernel has no third-party crate dependencies. External components: QEMU and its bundled
 OpenSBI firmware (`-bios default`). The firmware version is therefore determined
 by the QEMU installation; pinning it is an open item in the roadmap.
 

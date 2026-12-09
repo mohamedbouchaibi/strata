@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# QEMU integration test for Phase 1.
+# QEMU integration test.
 #
-#   positive: default build prints the boot banner, passes the trap and timer
-#             self-tests, prints STRATA BOOT OK and powers off with status 0.
-#   negative: selftest-panic and selftest-illegal-insn builds must print a
-#             KERNEL PANIC with the expected cause and exit with nonzero status.
+#   positive: the default build discovers the platform from the device tree,
+#             enables Sv39, passes the boot self-tests, prints STRATA BOOT OK
+#             and powers off with status 0.
+#   negative: each selftest-* feature build must print a KERNEL PANIC with the
+#             expected cause, must not reach STRATA BOOT OK, and must exit with
+#             nonzero status.
 #
 # Every QEMU run has a wall-clock timeout so a hung kernel fails the test.
 set -uo pipefail
@@ -69,10 +71,17 @@ run_case() {
 
 run_case boot zero "" \
     "Strata 0.1.0" \
-    "sbi: spec v" \
+    "dtb: memory 0x80000000..0x88000000" \
+    "dtb: uart ns16550a at 0x10000000" \
+    "dtb: timebase 10000000 Hz" \
+    "paging: sv39 enabled" \
     "selftest: breakpoint trap round-trip ok" \
     "selftest: 3 timer interrupts" \
-    "STRATA BOOT OK"
+    "selftest: frame allocator ok" \
+    "selftest: page permissions ok" \
+    "selftest: heap ok" \
+    "STRATA BOOT OK" \
+    "!KERNEL PANIC"
 
 run_case panic nonzero selftest-panic \
     "selftest: breakpoint trap round-trip ok" \
@@ -83,6 +92,24 @@ run_case panic nonzero selftest-panic \
 run_case illegal-insn nonzero selftest-illegal-insn \
     "KERNEL PANIC" \
     "kernel fault: illegal instruction (scause=0x2)" \
+    "!STRATA BOOT OK"
+
+run_case write-text nonzero selftest-write-text \
+    "kernel fault: store/AMO page fault (scause=0xf)" \
+    "!STRATA BOOT OK"
+
+run_case exec-data nonzero selftest-exec-data \
+    "kernel fault: instruction page fault (scause=0xc)" \
+    "!STRATA BOOT OK"
+
+run_case unmapped-access nonzero selftest-unmapped-access \
+    "kernel fault: load page fault (scause=0xd)" \
+    "stval=0x1000" \
+    "!STRATA BOOT OK"
+
+run_case stack-overflow nonzero selftest-stack-overflow \
+    "KERNEL PANIC" \
+    "kernel stack overflow" \
     "!STRATA BOOT OK"
 
 # Leave the default build in place for `cargo run`.

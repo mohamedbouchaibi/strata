@@ -4,11 +4,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-# Deliberately empty: the kernel has no external dependencies.
+# No external crates. kcore is this repository's host-testable kernel logic.
 [dependencies]
+strata-kcore = { path = "../kcore" }
 
 [features]
 # Negative boot tests used by tools/smoke-test.sh. Each one must make the
 # kernel fail loudly and exit QEMU with a nonzero status.
 selftest-panic = []
 selftest-illegal-insn = []
+selftest-stack-overflow = []
+selftest-write-text = []
+selftest-exec-data = []
+selftest-unmapped-access = []

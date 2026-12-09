@@ -103,6 +103,16 @@ extern "C" fn trap_handler(frame: &mut TrapFrame) {
     }
 }
 
+/// Entered from trap.s on the emergency stack when a trap arrives with the
+/// stack pointer in or just above a guard page.
+#[no_mangle]
+extern "C" fn kernel_stack_overflow(sepc: usize, stval: usize, sp: usize) -> ! {
+    panic!(
+        "kernel stack overflow: sepc={:#x} stval={:#x} sp={:#x}",
+        sepc, stval, sp
+    );
+}
+
 fn exception_name(code: usize) -> &'static str {
     match code {
         0 => "instruction address misaligned",

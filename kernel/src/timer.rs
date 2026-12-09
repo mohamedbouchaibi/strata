@@ -1,16 +1,28 @@
 //! Supervisor timer via SBI TIME.
 //!
-//! The timebase is fixed at QEMU virt's 10 MHz. It should come from the device
-//! tree (/cpus/timebase-frequency); that is deferred until DTB parsing exists.
+//! The timebase frequency comes from the device tree.
 
 use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-pub const TIMEBASE_HZ: u64 = 10_000_000;
-const TICK_INTERVAL: u64 = TIMEBASE_HZ / 100; // 10 ms
+const TICKS_PER_SECOND: u64 = 100;
 const SIE_STIE: usize = 1 << 5;
 
 static TICKS: AtomicU64 = AtomicU64::new(0);
+static TIMEBASE_HZ: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_timebase(hz: u64) {
+    assert!(hz >= TICKS_PER_SECOND, "implausible timebase {hz} Hz");
+    TIMEBASE_HZ.store(hz, Ordering::Relaxed);
+}
+
+pub fn timebase_hz() -> u64 {
+    TIMEBASE_HZ.load(Ordering::Relaxed)
+}
+
+fn tick_interval() -> u64 {
+    timebase_hz() / TICKS_PER_SECOND
+}
 
 pub fn now() -> u64 {
     let t: u64;
@@ -26,7 +38,7 @@ pub fn ticks() -> u64 {
 /// Arms the periodic tick and unmasks the supervisor timer interrupt.
 /// Global interrupt enable (sstatus.SIE) is left to the caller.
 pub fn start() {
-    crate::sbi::set_timer(now() + TICK_INTERVAL);
+    crate::sbi::set_timer(now() + tick_interval());
     // SAFETY: enabling STIE only affects timer interrupt delivery.
     unsafe { asm!("csrs sie, {}", in(reg) SIE_STIE) };
 }
@@ -39,5 +51,5 @@ pub fn stop() {
 
 pub(crate) fn on_interrupt() {
     TICKS.fetch_add(1, Ordering::Relaxed);
-    crate::sbi::set_timer(now() + TICK_INTERVAL);
+    crate::sbi::set_timer(now() + tick_interval());
 }

@@ -3,5 +3,12 @@
 version = 4
 
 [[package]]
+name = "strata-kcore"
+version = "0.1.0"
+
+[[package]]
 name = "strata-kernel"
 version = "0.1.0"
+dependencies = [
+ "strata-kcore",
+]

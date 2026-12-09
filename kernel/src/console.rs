@@ -1,13 +1,16 @@
-//! Polled NS16550A UART output on QEMU virt.
-//!
-//! The UART base address is fixed for QEMU virt. It is not yet read from the
-//! device tree; see ROADMAP.md (Phase 2).
+//! Console output: a polled NS16550A UART once its address is known from the
+//! device tree, the SBI debug console before that.
 
 use core::fmt::{self, Write};
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
-const UART0_BASE: usize = 0x1000_0000;
+static UART_BASE: AtomicUsize = AtomicUsize::new(0);
+
+pub fn set_uart(base: usize) {
+    UART_BASE.store(base, Ordering::Relaxed);
+}
+
 const REG_THR: usize = 0;
 const REG_LSR: usize = 5;
 const LSR_THR_EMPTY: u8 = 1 << 5;
@@ -16,11 +19,16 @@ struct Uart;
 
 impl Uart {
     fn put_byte(&mut self, b: u8) {
-        // SAFETY: UART0_BASE is the MMIO address of the NS16550A on QEMU virt,
-        // identity-mapped while paging is off. Byte-wide accesses are valid.
+        let base = UART_BASE.load(Ordering::Relaxed);
+        if base == 0 {
+            crate::sbi::debug_console_write_byte(b);
+            return;
+        }
+        // SAFETY: base is the ns16550a MMIO region from the device tree; it is
+        // identity-mapped (or paging is off). Byte-wide accesses are valid.
         unsafe {
-            while read_volatile((UART0_BASE + REG_LSR) as *const u8) & LSR_THR_EMPTY == 0 {}
-            write_volatile((UART0_BASE + REG_THR) as *mut u8, b);
+            while read_volatile((base + REG_LSR) as *const u8) & LSR_THR_EMPTY == 0 {}
+            write_volatile((base + REG_THR) as *mut u8, b);
         }
     }
 }
@@ -37,21 +45,13 @@ impl Write for Uart {
     }
 }
 
-static LOCK: AtomicBool = AtomicBool::new(false);
+static LOCK: crate::sync::IrqSpinLock<()> = crate::sync::IrqSpinLock::new(());
 
 /// Prints with the console lock held and supervisor interrupts masked, so a
 /// trap handler can never spin on a lock held by the code it interrupted.
 pub fn print(args: fmt::Arguments) {
-    let was_enabled = crate::trap::disable_interrupts();
-    while LOCK
-        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        core::hint::spin_loop();
-    }
+    let _guard = LOCK.lock();
     let _ = Uart.write_fmt(args);
-    LOCK.store(false, Ordering::Release);
-    crate::trap::restore_interrupts(was_enabled);
 }
 
 /// Lock-free output for the panic path. May interleave with other output,
