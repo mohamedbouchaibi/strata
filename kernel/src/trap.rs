@@ -20,6 +20,7 @@ const _: () = assert!(core::mem::size_of::<TrapFrame>() == 272);
 const SSTATUS_SIE: usize = 1 << 1;
 const INTERRUPT_BIT: usize = 1 << 63;
 const IRQ_S_TIMER: usize = 5;
+const IRQ_S_EXTERNAL: usize = 9;
 const EXC_BREAKPOINT: usize = 3;
 
 static BREAKPOINTS: AtomicUsize = AtomicUsize::new(0);
@@ -84,6 +85,8 @@ extern "C" fn trap_handler(frame: &mut TrapFrame) {
     if scause & INTERRUPT_BIT != 0 {
         match code {
             IRQ_S_TIMER => crate::timer::on_interrupt(),
+            // Only taken while the scheduler idles with interrupts enabled.
+            IRQ_S_EXTERNAL => crate::process::external_interrupt(),
             _ => panic!("unexpected interrupt {} (scause={:#x})", code, scause),
         }
     } else {

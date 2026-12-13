@@ -144,7 +144,7 @@ fn map_range(pt: &mut PageTable, start: usize, end: usize, flags: u64) -> usize 
 /// Mapped, identity, global:
 /// - kernel text R+X, rodata R, data/bss/stacks R+W, stack guard unmapped;
 /// - all other RAM R+W, except firmware below the kernel and reserved regions;
-/// - UART and test device MMIO R+W.
+/// - UART, test device and PLIC MMIO R+W.
 pub fn init_paging(p: &Platform) {
     let k = kernel_layout();
     let mut pt = PageTable::new(&mut IdentityTables).expect("no frame for root page table");
@@ -176,7 +176,7 @@ pub fn init_paging(p: &Platform) {
             pages += map_range(&mut pt, va, va + PAGE_SIZE, PTE_R | PTE_W);
         }
     }
-    for dev in [p.uart, p.test_device].into_iter().flatten() {
+    for dev in [p.uart, p.test_device, p.plic].into_iter().flatten() {
         pages += map_range(
             &mut pt,
             dev.base as usize,
@@ -192,6 +192,7 @@ pub fn init_paging(p: &Platform) {
         .iter()
         .chain(p.uart.iter())
         .chain(p.test_device.iter())
+        .chain(p.plic.iter())
         .map(|r| r.end() as usize)
         .max()
         .unwrap();
@@ -313,17 +314,29 @@ pub fn map_user(pt: &mut PageTable, va: usize, pa: usize, flags: u64) -> Result<
     pt.map(&mut IdentityTables, va, pa, flags)
 }
 
+/// Removes one user mapping and flushes the TLB. Returns the physical page;
+/// the caller decides whether to free it.
+pub fn unmap_user(pt: &mut PageTable, va: usize) -> Result<usize, MapError> {
+    assert!(USER_ROOT_SLOTS.contains(&(va >> 30)), "not a user address");
+    let pa = pt.unmap(&mut IdentityTables, va)?;
+    sfence_all();
+    Ok(pa)
+}
+
 pub fn translate_in(pt: &PageTable, va: usize) -> Option<(usize, u64)> {
     pt.translate(&mut IdentityTables, va)
 }
 
-/// Frees every user page, every user page-table page and the root.
+/// Frees every user page, every user page-table page and the root. Device
+/// pages (outside the RAM span) are unmapped but not freed.
 pub fn destroy_user_page_table(mut pt: PageTable) {
     let mut frames = FRAMES.lock();
     let fa = frames.as_mut().expect("frame allocator");
-    pt.teardown(&mut IdentityTables, USER_ROOT_SLOTS, |pa, _| {
-        fa.free(pa)
-            .unwrap_or_else(|e| panic!("free user frame {pa:#x}: {e:?}"))
+    pt.teardown(&mut IdentityTables, USER_ROOT_SLOTS, |pa, is_table| {
+        if is_table || fa.in_span(pa) {
+            fa.free(pa)
+                .unwrap_or_else(|e| panic!("free user frame {pa:#x}: {e:?}"))
+        }
     });
     fa.free(pt.root())
         .unwrap_or_else(|e| panic!("free root {:#x}: {e:?}", pt.root()));

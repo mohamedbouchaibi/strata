@@ -2,13 +2,21 @@
 # QEMU integration test.
 #
 #   positive: the default build discovers the platform from the device tree,
-#             enables Sv39, passes the boot self-tests, prints STRATA BOOT OK
-#             and powers off with status 0.
+#             enables Sv39, passes the boot self-tests, runs the user
+#             programs (console driver, capability and IPC checks, a line of
+#             serial input), prints STRATA BOOT OK and powers off with
+#             status 0.
 #   negative: each selftest-* feature build must print a KERNEL PANIC with the
 #             expected cause, must not reach STRATA BOOT OK, and must exit with
 #             nonzero status.
 #
 # Every QEMU run has a wall-clock timeout so a hung kernel fails the test.
+#
+# Serial input: a case can set CASE_PROMPT and CASE_INPUT. The input is
+# typed into QEMU's serial port only once the prompt appears in the output,
+# like a person at the keyboard. (Input that is already waiting when the
+# firmware starts is partly discarded: OpenSBI reads the UART's receive
+# register while setting the UART up.)
 set -uo pipefail
 
 cd "$(dirname "$0")/.."
@@ -17,6 +25,8 @@ ELF=target/riscv64imac-unknown-none-elf/debug/strata-kernel
 LOGDIR="${SMOKE_LOGDIR:-target/smoke}"
 mkdir -p "$LOGDIR"
 failures=0
+CASE_PROMPT=""
+CASE_INPUT=""
 
 # run_case <name> <expect-exit: zero|nonzero> <cargo features or ""> <pattern>...
 # A pattern prefixed with '!' must NOT appear in the output.
@@ -33,14 +43,28 @@ run_case() {
         cargo build -q || { echo "FAIL $name: build"; failures=$((failures+1)); return; }
     fi
 
+    local fifo="$LOGDIR/$name.stdin"
+    rm -f "$fifo"
+    mkfifo "$fifo"
     qemu-system-riscv64 -machine virt -cpu rv64 -smp 1 -m 128M \
         -display none -serial stdio -monitor none -bios default \
-        -kernel "$ELF" </dev/null >"$log" 2>&1 &
+        -kernel "$ELF" <"$fifo" >"$log" 2>&1 &
     local pid=$!
+    # Opening the write end lets QEMU's open of the read end complete. It
+    # stays open, so QEMU never sees end of input.
+    exec 3>"$fifo"
     ( sleep "$TIMEOUT"; kill -9 "$pid" 2>/dev/null ) &
     local watchdog=$!
+    if [[ -n $CASE_INPUT ]]; then
+        while kill -0 "$pid" 2>/dev/null && ! grep -q -- "$CASE_PROMPT" "$log"; do
+            sleep 0.1
+        done
+        printf '%s' "$CASE_INPUT" >&3
+    fi
     wait "$pid"
     local status=$?
+    exec 3>&-
+    rm -f "$fifo"
     kill "$watchdog" 2>/dev/null
     wait "$watchdog" 2>/dev/null
 
@@ -78,33 +102,50 @@ run_case() {
     fi
 }
 
+CASE_PROMPT="readline: type a line"
+CASE_INPUT=$'hello strata\r'
 run_case boot zero "" \
     "Strata 0.1.0" \
     "dtb: memory 0x80000000..0x88000000" \
     "dtb: uart ns16550a at 0x10000000" \
     "dtb: timebase 10000000 Hz" \
     "paging: sv39 enabled" \
+    "plic: 0xc000000" \
     "selftest: breakpoint trap round-trip ok" \
     "selftest: 3 timer interrupts" \
     "selftest: frame allocator ok" \
     "selftest: page permissions ok" \
     "selftest: heap ok" \
-    "hello from pid 2" \
-    "proc: pid 2 (hello) exited with code 0" \
-    "proc: pid 3 (fault-kernel-read) killed: load page fault" \
-    "proc: pid 4 (fault-null-write) killed: store/AMO page fault" \
-    "proc: pid 5 (fault-illegal) killed: illegal instruction" \
+    "proc: spawned pid 1 (console, .*uart 0x10000000 irq 10 handed over" \
+    "console: user-space uart driver ready" \
+    "hello from pid 3" \
+    "proc: pid 3 (hello) exited with code 0" \
+    "proc: pid 4 (fault-kernel-read) killed: load page fault" \
+    "proc: pid 5 (fault-null-write) killed: store/AMO page fault" \
+    "proc: pid 6 (fault-illegal) killed: illegal instruction" \
     "syscall-check: ok" \
-    "proc: pid 6 (syscall-check) exited with code 0" \
-    "proc: pid 1 (hog) exited with code 0" \
-    "hello from pid 2 >> hog: done" \
+    "proc: pid 7 (syscall-check) exited with code 0" \
+    "cap-check: ok (" \
+    "proc: pid 8 (cap-check) exited with code 0" \
+    "cap-peer: ok" \
+    "proc: pid 9 (cap-peer) exited with code 0" \
+    "readline: type a line >> readline: got \"hello strata\" (12 bytes)" \
+    "proc: pid 10 (readline-check) exited with code 0" \
+    "proc: pid 2 (hog) exited with code 0" \
+    "hello from pid 3 >> hog: done" \
     "syscall-check: ok >> hog: done" \
-    "proc: all processes finished: 3 exited, 3 killed" \
+    "proc: stopping daemon pid 1 (console)" \
+    "proc: all processes finished: 6 exited, 3 killed, 1 daemon stopped" \
+    "cap: no capabilities or objects outlived their processes" \
     "proc: no frames leaked" \
     "STRATA BOOT OK" \
     "!isolation broken" \
     "!FAIL" \
+    "!kernel output lost" \
+    "!spurious interrupt" \
     "!KERNEL PANIC"
+CASE_PROMPT=""
+CASE_INPUT=""
 
 run_case panic nonzero selftest-panic \
     "selftest: breakpoint trap round-trip ok" \

@@ -1,7 +1,8 @@
 # Architecture
 
-This describes the intended structure. Only the kernel's boot path exists today
-(see ROADMAP.md); everything else is a plan and will change as it meets code.
+This describes the intended structure. The sections marked "current" exist
+today (see ROADMAP.md); everything else is a plan and will change as it meets
+code.
 
 ## Layers
 
@@ -43,7 +44,7 @@ platform          OpenSBI, QEMU virt: UART, CLINT/PLIC, VirtIO block/net/gpu/inp
 - RAM is identity-mapped (VA = PA) with 4 KiB pages, global, supervisor-only.
   Kernel text is R+X, rodata R, everything else R+W; no page is W+X.
 - Firmware memory below the kernel and device-tree reserved regions are not
-  mapped. Only the UART and test device MMIO are mapped.
+  mapped. Of the devices, only the UART, test device and PLIC are mapped.
 - Physical frames: a two-bitmap allocator (`managed`, `used`) stored just after
   the kernel image. Double free and freeing reserved frames are detected.
 - Heap: power-of-two size classes 16..2048 B carved from frames; larger
@@ -51,8 +52,9 @@ platform          OpenSBI, QEMU virt: UART, CLINT/PLIC, VirtIO block/net/gpu/inp
 - Kernel stacks live in 64 KiB-aligned slots with an unmapped guard page at
   the bottom. The trap entry checks `sp` against the slot and, on overflow,
   switches to an emergency stack to report it.
-- Lock order: heap, then frames. Console is a leaf. All kernel locks mask
-  interrupts while held.
+- Lock order: scheduler (which also guards capability tables and kernel
+  objects), heap, kernel page table, frames. The console lock is a leaf. All
+  kernel locks mask interrupts while held.
 
 ## Processes (current)
 
@@ -69,18 +71,57 @@ platform          OpenSBI, QEMU virt: UART, CLINT/PLIC, VirtIO block/net/gpu/inp
   returns to it on yield, timer preemption, exit or fault. The scheduler
   switches `satp` into the process before running it and back to the kernel
   table afterwards, so a finished process's tables can be freed.
-- The kernel runs with interrupts masked; timer preemption happens only in
-  user mode.
+- The kernel runs with interrupts masked; timer preemption and device
+  interrupts happen in user mode, or while the scheduler idles in `wfi` with
+  nothing runnable.
+- A process blocked in IPC is not runnable. Whoever wakes it (the other side
+  of an IPC, a notification signal, an object being destroyed) writes its
+  results into its saved registers first.
 - The kernel reads user memory by walking the process page table and using
   the identity map of the backing frame. It never dereferences user virtual
   addresses and never sets `sstatus.SUM`.
+
+## Capabilities and IPC (current)
+
+- One capability space for the whole system (`kcore::cap`): 16 tables of 64
+  slots, one table per process, sharing a pool of 512 capability nodes. Each
+  node records its parent, forming the derivation tree that `cap_revoke`
+  walks. The structure is host-tested, including a 20,000-step random test
+  checked against an independent model of the tree.
+- Kernel objects (`kernel/src/object.rs`): endpoints and notifications are
+  created by the kernel at boot and destroyed with their last capability;
+  device memory regions, interrupt lines and the debug log are fixed.
+- IPC is synchronous rendezvous: the kernel copies the message directly from
+  the sender's buffer to the receiver's (through the identity map) and moves
+  or copies at most one capability. There is no kernel buffering.
+- Interrupts: the PLIC's lines are claimed by the kernel, signalled to the
+  notification attached to the line, and completed only when the driver calls
+  `irq_ack`. The PLIC context is fixed to hart 0, S-mode.
+
+## Console (current)
+
+- The UART driver is a user process, `console`, started first. The kernel
+  gives it the UART's register page, its interrupt line, a notification for
+  that line and the console endpoint, and stops touching the UART.
+- Other programs print by sending `'W'` messages to the console endpoint
+  through their `STDOUT` capability; one message is printed whole, so lines
+  from different programs do not mix. Input is line-buffered with echo and
+  backspace; a line goes to whoever asked for one with an `'R'` message.
+- Kernel messages go through the firmware's console (SBI) while the driver
+  owns the UART. The driver can be preempted halfway through a line, so the
+  kernel holds its own output in a buffer and writes it only when the
+  scheduler sees the driver blocked, i.e. between its writes. A panic writes
+  immediately.
+- The boot run ends when every ordinary program has ended and the driver is
+  idle; the kernel then stops the driver (a daemon) and takes the console
+  back.
 
 ## Kernel source layout
 
 ```
 kernel/src/arch/riscv64/   entry, trap vectors, context switch
 kernel/src/                memory, platform, traps, processes, syscalls
-kcore/src/                 pure logic: fdt, frame allocator, heap, sv39, elf, abi
+kcore/src/                 pure logic: fdt, frame allocator, heap, sv39, elf, cap, abi
 user/                      user runtime and programs
 ```
 
@@ -91,5 +132,7 @@ user/                      user runtime and programs
 3. `_start` sets `gp`, `sp`, zeroes `.bss`, calls `kmain`.
 4. `kmain` installs `stvec`, parses the DTB (console via SBI until then),
    switches the console to the UART, sets up frames, builds the page table and
-   writes `satp`, runs self-tests, runs the embedded user programs to
-   completion, checks for leaked frames, and powers off.
+   writes `satp`, sets up the PLIC, runs self-tests, then starts the console
+   driver and the embedded user programs with their initial capabilities,
+   runs them to completion, checks that no capability, kernel object or frame
+   outlived them, and powers off.

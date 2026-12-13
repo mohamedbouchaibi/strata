@@ -87,9 +87,17 @@ pub fn shutdown(failure: bool) -> ! {
         const FINISHER_FAIL: u32 = 0x3333;
         const EXIT_CODE: u32 = 1;
         // SAFETY: the device tree places a sifive,test0 device here; it is
-        // identity-mapped (or paging is off). The write does not return on QEMU.
+        // identity-mapped (or paging is off).
         unsafe {
             core::ptr::write_volatile(test as *mut u32, FINISHER_FAIL | (EXIT_CODE << 16));
+        }
+        // QEMU turns the write into an asynchronous shutdown request and the
+        // hart keeps running until it is handled. Going straight on to SRST
+        // would let OpenSBI's poweroff (a FINISHER_PASS write) replace the
+        // exit code with 0, so wait up to a second for the machine to stop.
+        let deadline = crate::timer::now() + crate::timer::timebase_hz();
+        while crate::timer::now() < deadline {
+            core::hint::spin_loop();
         }
     }
     const RESET_TYPE_SHUTDOWN: usize = 0;

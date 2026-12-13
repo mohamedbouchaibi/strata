@@ -8,14 +8,18 @@ desktop) built on a capability microkernel. Its distinguishing features
 programs, resource inspection) rest on an explicit resource model, but nothing
 in normal use requires knowing that model.
 
-Current state: **Phase 3 of [ROADMAP.md](ROADMAP.md) complete**. The kernel
+Current state: **Phase 4 of [ROADMAP.md](ROADMAP.md) complete**. The kernel
 boots under OpenSBI, discovers the machine from the device tree, runs with
-Sv39 paging, and runs isolated user processes loaded from ELF images, with
-preemptive scheduling and a small syscall ABI ([docs/abi.md](docs/abi.md)). At
-boot it runs a fixed set of test programs, reports how each ended, checks that
-no memory leaked, and powers off. There is no IPC, filesystem or shell yet. See [docs/architecture.md](docs/architecture.md) for the intended
-structure and [docs/spec/resource-model.md](docs/spec/resource-model.md) for the
-resource model (specification only; implementation is Phase 8).
+Sv39 paging, and runs isolated user processes loaded from ELF images with
+preemptive scheduling. Processes hold capabilities, not ambient authority:
+they talk through IPC endpoints, pass capabilities to each other, and can
+revoke what they handed out ([docs/abi.md](docs/abi.md)). The UART driver is a
+user process that gets keyboard interrupts through a notification. At boot
+the kernel runs a fixed set of test programs, reports how each ended, checks
+that nothing leaked, and powers off. There is no filesystem or shell yet. See
+[docs/architecture.md](docs/architecture.md) for the structure and
+[docs/spec/resource-model.md](docs/spec/resource-model.md) for the resource
+model (specification only; implementation is Phase 8).
 
 ## Requirements (macOS, Apple Silicon)
 
@@ -40,7 +44,7 @@ Tested with: QEMU 11.1.4 (bundled OpenSBI v1.8.1, SBI 3.0), macOS 26.2, arm64.
 
 ```bash
 cargo build                 # kernel ELF in target/riscv64imac-unknown-none-elf/debug/
-cargo run                   # boot in QEMU (exit with Ctrl-A then X)
+cargo run                   # boot in QEMU (type a line when asked; Ctrl-A then X quits)
 tools/host-test.sh          # unit tests for kcore, on the host
 tools/smoke-test.sh         # QEMU integration tests, see below
 ```
@@ -51,11 +55,16 @@ tools/smoke-test.sh         # QEMU integration tests, see below
 qemu-system-riscv64 -machine virt -cpu rv64 -smp 1 -m 128M -nographic -bios default -kernel <elf>
 ```
 
+The boot run waits for one line of keyboard input (`readline-check`), so
+`cargo run` pauses at `readline: type a line and press enter`.
+
 `tools/smoke-test.sh` boots several builds of the kernel, each under a
-wall-clock timeout. The default build must pass every boot self-test, run the
-user programs with the expected outcome for each (including the faulting ones
-being killed and `hello` finishing before the CPU-bound `hog`), leak no frames,
-and exit 0. Each `selftest-*` feature build injects one failure and must panic with the
+wall-clock timeout. The default build must pass every boot self-test and run
+the user programs with the expected outcome for each: the faulting ones are
+killed, `hello` finishes before the CPU-bound `hog`, the capability checks
+pass, and a line typed into the serial port (sent once the prompt appears)
+comes back through the console driver. Nothing may leak, and the run must
+exit 0. Each `selftest-*` feature build injects one failure and must panic with the
 expected cause and exit 1:
 
 | case              | feature                    | expected panic cause                      |
@@ -80,15 +89,17 @@ kernel/
   src/main.rs               kmain, panic handler
   src/platform.rs           device tree discovery
   src/memory.rs             frame allocator setup, kernel page table, heap
-  src/console.rs            UART output (SBI console before the DTB is read)
+  src/console.rs            kernel console: UART, then SBI once the driver owns it
   src/sbi.rs                SBI calls, shutdown
   src/trap.rs               trap dispatch
   src/timer.rs              periodic supervisor timer
   src/sync.rs               interrupt-masking spinlock
   src/selftest.rs           boot self-tests and injected failures
-  src/process.rs            processes, scheduler, ELF loading, user traps
-  src/syscall.rs            syscall dispatch, user buffer validation
-  src/programs.rs           embedded user programs and the boot run
+  src/process.rs            processes, scheduler, blocking, ELF loading, user traps
+  src/syscall.rs            syscalls: capabilities, IPC, notifications, devices
+  src/object.rs             endpoints, notifications, device regions, irq lines
+  src/plic.rs               interrupt controller
+  src/programs.rs           embedded user programs, initial capabilities, boot run
   build.rs                  links the kernel; builds user/ and embeds it
 kcore/                      hardware-independent logic, unit-tested on the host
   src/fdt.rs                device tree parser
@@ -96,10 +107,13 @@ kcore/                      hardware-independent logic, unit-tested on the host
   src/heap.rs               size-class heap
   src/sv39.rs               Sv39 page tables
   src/elf.rs                ELF64 executable validation
-  src/abi.rs                syscall numbers, errors, user address range
+  src/cap.rs                capability tables, derivation tree, revocation
+  src/abi.rs                syscall numbers, errors, rights, user address range
 user/                       user programs (separate workspace, riscv64imac)
-  src/lib.rs                ulib: syscalls, println, entry, panic
-  src/bin/                  hello, hog, fault-*, syscall-check
+  src/lib.rs                ulib: syscalls, println via the console, entry, panic
+  src/bin/console.rs        user-space UART driver and console service
+  src/bin/                  hello, hog, fault-*, syscall-check, cap-check,
+                            cap-peer, readline-check
   tests/fixtures/           DTB dumped from QEMU virt
 tools/                      QEMU runner, smoke test, host test
 docs/                       architecture, ABI, resource model specification

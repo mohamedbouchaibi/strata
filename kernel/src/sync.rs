@@ -2,7 +2,8 @@
 //!
 //! On a single hart this makes critical sections atomic with respect to trap
 //! handlers; the atomic flag is what will make it correct once more harts run.
-//! Lock order, outermost first: heap -> frames. Console is a leaf.
+//! Lock order, outermost first: scheduler -> heap -> kernel page table ->
+//! frames. The console lock is a leaf.
 
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
@@ -41,6 +42,24 @@ impl<T> IrqSpinLock<T> {
         Guard {
             lock: self,
             irqs_were_enabled,
+        }
+    }
+
+    /// Like `lock`, but gives up instead of spinning if the lock is held.
+    pub fn try_lock(&self) -> Option<Guard<'_, T>> {
+        let irqs_were_enabled = crate::trap::disable_interrupts();
+        if self
+            .locked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            Some(Guard {
+                lock: self,
+                irqs_were_enabled,
+            })
+        } else {
+            crate::trap::restore_interrupts(irqs_were_enabled);
+            None
         }
     }
 }

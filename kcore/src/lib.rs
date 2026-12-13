@@ -8,6 +8,7 @@
 extern crate std;
 
 pub mod abi;
+pub mod cap;
 pub mod elf;
 pub mod fdt;
 pub mod frame;

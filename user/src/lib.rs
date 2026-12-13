@@ -1,65 +1,184 @@
 //! Minimal user runtime: syscall wrappers, console printing, entry point and
 //! panic handler. Programs use `ulib::entry!(main)` and return an exit code.
+//!
+//! `println!` sends each line as one message to the console service through
+//! the STDOUT capability (initial handle 0).
 
 #![no_std]
 
 use core::fmt::{self, Write};
 pub use kcore::abi;
 
+/// The console service's message protocol. The first byte selects the
+/// operation.
+pub mod console {
+    /// `WRITE` followed by bytes to print.
+    pub const WRITE: u8 = b'W';
+    /// `READ_LINE` with a capability attached: the next input line is sent
+    /// back on that capability, which the console then deletes.
+    pub const READ_LINE: u8 = b'R';
+}
+
 pub mod sys {
     use core::arch::asm;
     use kcore::abi::sys;
 
+    /// Raw system call: five arguments in a0..a4, results from a0..a3.
     #[inline(always)]
-    pub fn syscall(n: usize, a0: usize, a1: usize) -> isize {
-        let ret: isize;
-        // SAFETY: ecall into the kernel; it preserves all registers but a0.
+    pub fn syscall5(n: usize, a: [usize; 5]) -> [usize; 4] {
+        let (r0, r1, r2, r3);
+        // SAFETY: ecall into the kernel, which preserves every register
+        // except the results in a0..a3. Memory reachable from the arguments
+        // may be read or written (no `nomem`).
         unsafe {
-            asm!("ecall", inlateout("a0") a0 as isize => ret, in("a1") a1, in("a7") n, options(nostack));
+            asm!("ecall",
+                inlateout("a0") a[0] => r0,
+                inlateout("a1") a[1] => r1,
+                inlateout("a2") a[2] => r2,
+                inlateout("a3") a[3] => r3,
+                in("a4") a[4],
+                in("a7") n,
+                options(nostack));
         }
-        ret
+        [r0, r1, r2, r3]
+    }
+
+    pub fn syscall(n: usize, a0: usize, a1: usize, a2: usize) -> isize {
+        syscall5(n, [a0, a1, a2, 0, 0])[0] as isize
+    }
+
+    fn res(v: usize) -> Result<usize, isize> {
+        if (v as isize) < 0 {
+            Err(v as isize)
+        } else {
+            Ok(v)
+        }
     }
 
     pub fn exit(code: i32) -> ! {
-        syscall(sys::EXIT, code as usize, 0);
+        syscall(sys::EXIT, code as usize, 0, 0);
         unreachable!("exit returned");
     }
 
-    pub fn console_write(buf: &[u8]) -> isize {
-        syscall(sys::CONSOLE_WRITE, buf.as_ptr() as usize, buf.len())
+    /// Writes straight to the kernel's debug console. Needs a DebugLog
+    /// capability with WRITE.
+    pub fn console_write(log: usize, buf: &[u8]) -> isize {
+        syscall(sys::CONSOLE_WRITE, log, buf.as_ptr() as usize, buf.len())
     }
 
     pub fn yield_now() {
-        syscall(sys::YIELD, 0, 0);
+        syscall(sys::YIELD, 0, 0, 0);
     }
 
     pub fn getpid() -> usize {
-        syscall(sys::GETPID, 0, 0) as usize
+        syscall(sys::GETPID, 0, 0, 0) as usize
     }
 
     pub fn clock_us() -> u64 {
-        syscall(sys::CLOCK_US, 0, 0) as u64
+        syscall(sys::CLOCK_US, 0, 0, 0) as u64
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct CapInfo {
+        pub kind: usize,
+        pub rights: usize,
+        pub badge: u64,
+    }
+
+    pub fn cap_info(h: usize) -> Result<CapInfo, isize> {
+        let r = syscall5(sys::CAP_INFO, [h, 0, 0, 0, 0]);
+        res(r[0]).map(|kind| CapInfo {
+            kind,
+            rights: r[1],
+            badge: r[2] as u64,
+        })
+    }
+
+    /// New capability in the caller's table with `rights` (a subset) and,
+    /// if the source is unbadged, `badge` (0 keeps the source's badge).
+    pub fn cap_derive(h: usize, rights: usize, badge: u64) -> Result<usize, isize> {
+        res(syscall(sys::CAP_DERIVE, h, rights, badge as usize) as usize)
+    }
+
+    pub fn cap_delete(h: usize) -> isize {
+        syscall(sys::CAP_DELETE, h, 0, 0)
+    }
+
+    /// Deletes every capability derived from `h`; returns how many.
+    pub fn cap_revoke(h: usize) -> isize {
+        syscall(sys::CAP_REVOKE, h, 0, 0)
+    }
+
+    /// Sends `buf` (and capability `cap`, or 0) on endpoint `ep`. Blocks
+    /// until a receiver takes it. Flags: `abi::SEND_MOVE`.
+    pub fn send(ep: usize, buf: &[u8], cap: usize, flags: usize) -> isize {
+        syscall5(
+            sys::SEND,
+            [ep, buf.as_ptr() as usize, buf.len(), cap, flags],
+        )[0] as isize
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Msg {
+        /// Bytes delivered (0 for a notification).
+        pub len: usize,
+        /// The sender's badge, or the notification bits.
+        pub badge: u64,
+        /// Received capability handle, or 0.
+        pub cap: usize,
+        /// `abi::RECV_MESSAGE` or `abi::RECV_NOTIFICATION`.
+        pub kind: usize,
+    }
+
+    pub fn recv(ep: usize, buf: &mut [u8]) -> Result<Msg, isize> {
+        let r = syscall5(sys::RECV, [ep, buf.as_mut_ptr() as usize, buf.len(), 0, 0]);
+        res(r[0]).map(|len| Msg {
+            len,
+            badge: r[1] as u64,
+            cap: r[2],
+            kind: r[3],
+        })
+    }
+
+    pub fn notify_signal(n: usize, bits: u64) -> isize {
+        syscall(sys::NOTIFY_SIGNAL, n, bits as usize, 0)
+    }
+
+    pub fn notify_wait(n: usize) -> Result<u64, isize> {
+        res(syscall(sys::NOTIFY_WAIT, n, 0, 0) as usize).map(|b| b as u64)
+    }
+
+    pub fn notify_bind(n: usize) -> isize {
+        syscall(sys::NOTIFY_BIND, n, 0, 0)
+    }
+
+    pub fn irq_ack(irq: usize) -> isize {
+        syscall(sys::IRQ_ACK, irq, 0, 0)
+    }
+
+    pub fn map_device(dev: usize, va: usize) -> isize {
+        syscall(sys::MAP_DEVICE, dev, va, 0)
     }
 }
 
-/// Formats into a fixed buffer and writes it with one syscall, so a line from
-/// one process is not interleaved with another's. Longer output is split.
+/// Formats into a fixed buffer and sends it to the console as one message,
+/// so a line from one process is not interleaved with another's. Longer
+/// output is split.
 pub struct LineWriter {
-    buf: [u8; 256],
+    buf: [u8; abi::IPC_MAX],
     len: usize,
 }
 
 impl LineWriter {
     pub const fn new() -> Self {
-        LineWriter {
-            buf: [0; 256],
-            len: 0,
-        }
+        let mut buf = [0; abi::IPC_MAX];
+        buf[0] = console::WRITE;
+        LineWriter { buf, len: 1 }
     }
     pub fn flush(&mut self) {
-        if self.len > 0 {
-            sys::console_write(&self.buf[..self.len]);
-            self.len = 0;
+        if self.len > 1 {
+            sys::send(abi::STDOUT, &self.buf[..self.len], 0, 0);
+            self.len = 1;
         }
     }
 }

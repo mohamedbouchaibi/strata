@@ -65,6 +65,12 @@ impl<'a> FrameAllocator<'a> {
         (0..self.frames).filter(|&i| get(self.managed, i)).count()
     }
 
+    /// Whether `pa` lies inside the span this allocator covers (RAM, holes
+    /// and reserved frames included). Device memory lies outside it.
+    pub fn in_span(&self, pa: usize) -> bool {
+        pa >= self.base && pa < self.base + self.frames * PAGE_SIZE
+    }
+
     pub fn free_count(&self) -> usize {
         self.free
     }

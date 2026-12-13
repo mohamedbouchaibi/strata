@@ -76,6 +76,8 @@ pub struct Platform {
     pub reserved: RegionList,
     pub timebase_hz: Option<u64>,
     pub uart: Option<Region>,
+    /// First cell of the UART node's `interrupts` property (its PLIC source).
+    pub uart_irq: Option<u32>,
     pub test_device: Option<Region>,
     pub plic: Option<Region>,
     /// Size of the blob itself, so the kernel can reserve it.
@@ -132,6 +134,7 @@ struct Node<'a> {
     is_memory: bool,
     compat: u8,
     reg: Option<&'a [u8]>,
+    interrupts: Option<&'a [u8]>,
     timebase: Option<u64>,
 }
 
@@ -146,6 +149,7 @@ impl Node<'_> {
         is_memory: false,
         compat: 0,
         reg: None,
+        interrupts: None,
         timebase: None,
     };
 }
@@ -208,6 +212,10 @@ fn record(p: &mut Platform, node: &Node, parent: &Node) -> Result<(), FdtError> 
     }
     if node.compat & COMPAT_UART != 0 && p.uart.is_none() {
         p.uart = first_reg(node.reg, ac, sc)?;
+        p.uart_irq = match node.interrupts {
+            Some(v) if v.len() >= 4 => Some(be32(v, 0)?),
+            _ => None,
+        };
     }
     if node.compat & COMPAT_TEST != 0 && p.test_device.is_none() {
         p.test_device = first_reg(node.reg, ac, sc)?;
@@ -247,6 +255,7 @@ pub fn parse(blob: &[u8]) -> Result<Platform, FdtError> {
         reserved: RegionList::new(),
         timebase_hz: None,
         uart: None,
+        uart_irq: None,
         test_device: None,
         plic: None,
         total_size: total,
@@ -326,6 +335,7 @@ pub fn parse(blob: &[u8]) -> Result<Platform, FdtError> {
                         }
                     }
                     b"reg" => node.reg = Some(value),
+                    b"interrupts" => node.interrupts = Some(value),
                     b"timebase-frequency" => {
                         node.timebase = Some(match len {
                             4 => be32(value, 0)? as u64,

@@ -18,6 +18,8 @@ Status key: **done**, **in progress**, **not started**.
 | 0.7 graphical         | 9      | multiple windows driven by keyboard and mouse; edit and save a document; browse files; launch terminal programs |
 | 0.9 workstation       | 10–11  | practical development workflow; package install; reproducible project environments |
 
+Release 0.1's criterion is met as of Phase 4 (local test runs).
+
 ## Phase 1: Boot, UART, panic, traps. **done** (2026-12-09)
 
 Phase 2 resolved the hardcoded addresses and the missing stack guard below.
@@ -41,6 +43,10 @@ Known limitations, carried forward:
 - UART, `sifive_test` and the 10 MHz timebase are hardcoded for QEMU `virt`.
 - Failure exit writes QEMU's `sifive_test` device directly: OpenSBI 1.8 on
   `virt` powers off via syscon-poweroff and drops the SRST failure reason.
+  QEMU handles that write asynchronously; until Phase 4 the kernel fell
+  through to SRST at once, and OpenSBI's poweroff could replace the exit code
+  with 0 (seen once in about 20 negative runs). The kernel now waits up to a
+  second for the machine to stop before falling back to SRST.
 - No stack guard page; a kernel stack overflow corrupts `.bss` silently.
 - Single hart (`-smp 1`).
 - Firmware version is whatever QEMU bundles; not pinned.
@@ -119,16 +125,60 @@ Known limitations, carried forward:
 - `console_write` holds the console lock for up to 64 KiB of polled output.
 - The kernel image embeds user binaries, so it grows with them.
 
-## Phase 4: Capabilities, IPC, userspace services. **not started**
+## Phase 4: Capabilities, IPC, userspace services. **done** (2026-12-13)
 
-- [ ] Per-process capability table; handles are (index, generation), validated
-      on every use; stale, out-of-range and wrong-type handles rejected.
-- [ ] Rights can be reduced on derivation, never amplified; exclusive
-      transfer invalidates the source handle; revocation of derived caps.
-- [ ] Synchronous IPC endpoints with capability transfer; async notifications
-      for interrupts.
-- [ ] UART driver moved to a userspace service; PLIC interrupts delivered to it.
-- [ ] Enforcement is by kernel checks, not Rust types.
+- [x] Per-process capability table; handles are (index, generation),
+      validated on every use. Malformed (`EBADH`), stale (`ESTALE`) and
+      wrong-kind (`EKIND`) handles get distinct errors (`cap-check`,
+      host tests).
+- [x] Rights can be reduced on derivation, never amplified; copying needs
+      `GRANT`; moving invalidates the source handle; revocation deletes all
+      descendants across processes. Host tests include a 20,000-step random
+      test against an independent model of the derivation tree; `cap-check`
+      and `cap-peer` exercise copy, move and revoke between two processes.
+- [x] Synchronous IPC endpoints with capability transfer (copy or move);
+      notifications, which a process can bind so that `recv` also returns
+      them.
+- [x] UART driver moved to a user process (`console`): it maps the UART's
+      registers, gets PLIC interrupts through a notification, and serves
+      output and line input over its endpoint. The smoke test types a line
+      into the serial port and checks it comes back (`readline-check`).
+- [x] Enforcement is by kernel checks on integer handles from untrusted
+      code; every capability, endpoint and notification is accounted for
+      after the run (checked at boot).
+
+Verified locally on macOS arm64 (QEMU 11.1.4, OpenSBI v1.8.1): 47 host tests,
+7 smoke cases, the full smoke suite repeated 3 times without a failure.
+
+Fixed along the way: the kernel stopped the console driver while it still held
+a line from a program that had just exited (the smoke test caught the missing
+line), and the failure exit race described under Phase 1.
+
+Known limitations, carried forward:
+
+- An endpoint lives as long as any capability to it, including send-only
+  ones held by clients. If a server dies, its clients are not told: a client
+  blocked in `send` waits forever. There is no notification of a peer's exit,
+  which recovery from service failures will need.
+- No timeouts, non-blocking IPC or call/reply; one capability per message;
+  messages are cut to the receiver's buffer without telling the sender.
+- Authority is checked at call time; a blocked sender whose capability is
+  revoked still delivers.
+- Fixed sizes: 16 capability tables of 64 slots, 512 capabilities in all;
+  revocation is quadratic in the capability pool.
+- All capabilities are granted by the kernel at boot; there is no process
+  creation or object creation from userspace yet.
+- The PLIC context is hardcoded for hart 0 in S-mode.
+- Kernel output is held back (up to 8 KiB, then dropped and counted) while
+  the console driver owns the UART, so kernel lines can appear later than the
+  events they describe.
+- Input already waiting in the UART when the firmware starts can be lost:
+  OpenSBI reads the receive register while setting the UART up (seen with
+  input piped in at boot).
+- The console driver is stopped by the kernel at the end of the boot run;
+  there is no shutdown protocol for services.
+- `console_write` (now gated by a debug-log capability) remains as a kernel
+  escape hatch for diagnostics.
 
 ## Phase 5: Storage. **not started**
 

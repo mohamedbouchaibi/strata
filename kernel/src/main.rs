@@ -5,7 +5,9 @@ extern crate alloc;
 
 mod console;
 mod memory;
+mod object;
 mod platform;
+mod plic;
 mod process;
 mod programs;
 mod sbi;
@@ -67,10 +69,14 @@ extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
 
     memory::init_frames(&platform, dtb);
     memory::init_paging(&platform);
+    if let Some(plic) = platform.plic {
+        plic::init(plic.base as usize);
+        println!("plic: {:#x}", plic.base);
+    }
 
     selftest::run();
     selftest::run_negative();
-    programs::run_boot_programs();
+    programs::run_boot_programs(&platform);
 
     println!("STRATA BOOT OK");
     sbi::shutdown(false)
