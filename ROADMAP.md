@@ -152,7 +152,15 @@ Verified locally on macOS arm64 (QEMU 11.1.4, OpenSBI v1.8.1): 47 host tests,
 
 Fixed along the way: the kernel stopped the console driver while it still held
 a line from a program that had just exited (the smoke test caught the missing
-line), and the failure exit race described under Phase 1.
+line), and the failure exit race described under Phase 1. The first CI runs
+failed on Ubuntu only because a NUL byte in the firmware banner made `grep`
+treat the log as binary (the smoke test now uses `grep -a`), and on macOS
+because of the exit race. They also showed that Ubuntu's QEMU ships OpenSBI
+1.3, which reports SBI 1.0; its kernel output after the handover arrived, so
+it does provide the debug console. Firmware without it would lose all kernel
+output after the handover, so the kernel now falls back to the legacy
+`console_putchar`, or to the UART itself; all three paths were booted locally
+by forcing each one.
 
 Known limitations, carried forward:
 

@@ -18,10 +18,17 @@ pub fn set_uart(base: usize) {
     UART_BASE.store(base, Ordering::Relaxed);
 }
 
-/// Stops touching the UART and writes through the SBI debug console instead.
-/// Used once a user-space driver owns the UART.
+/// Hands the UART to a user-space driver: from now on kernel output is held
+/// back (see the module documentation) and written through the firmware's
+/// console.
+///
+/// If the firmware has no console, the kernel keeps writing the UART itself.
+/// That is safe for the same reason the buffering is: held-back output is
+/// only written while the driver is blocked.
 pub fn defer_to_user_driver() {
-    UART_BASE.store(0, Ordering::Relaxed);
+    if crate::sbi::has_console() {
+        UART_BASE.store(0, Ordering::Relaxed);
+    }
     DEFER.store(true, Ordering::Relaxed);
 }
 

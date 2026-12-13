@@ -64,6 +64,7 @@ extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
         id,
         sbi::impl_version()
     );
+    println!("sbi: firmware console: {}", sbi::console_name());
     assert!(sbi::has_time(), "SBI TIME extension is required");
     assert!(sbi::has_srst(), "SBI SRST extension is required");
 

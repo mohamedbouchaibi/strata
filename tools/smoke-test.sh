@@ -11,6 +11,8 @@
 #             nonzero status.
 #
 # Every QEMU run has a wall-clock timeout so a hung kernel fails the test.
+# Logs are searched with grep -a: firmware banners can contain stray NUL
+# bytes, which would otherwise make grep treat a log as binary.
 #
 # Serial input: a case can set CASE_PROMPT and CASE_INPUT. The input is
 # typed into QEMU's serial port only once the prompt appears in the output,
@@ -56,7 +58,7 @@ run_case() {
     ( sleep "$TIMEOUT"; kill -9 "$pid" 2>/dev/null ) &
     local watchdog=$!
     if [[ -n $CASE_INPUT ]]; then
-        while kill -0 "$pid" 2>/dev/null && ! grep -q -- "$CASE_PROMPT" "$log"; do
+        while kill -0 "$pid" 2>/dev/null && ! grep -a -q -- "$CASE_PROMPT" "$log"; do
             sleep 0.1
         done
         printf '%s' "$CASE_INPUT" >&3
@@ -79,16 +81,16 @@ run_case() {
     for pat in "$@"; do
         if [[ $pat == *" >> "* ]]; then
             local a=${pat%% >> *} b=${pat#* >> } la lb
-            la=$(grep -n -m1 -- "$a" "$log" | cut -d: -f1)
-            lb=$(grep -n -m1 -- "$b" "$log" | cut -d: -f1)
+            la=$(grep -a -n -m1 -- "$a" "$log" | cut -d: -f1)
+            lb=$(grep -a -n -m1 -- "$b" "$log" | cut -d: -f1)
             if [[ -z $la || -z $lb || $la -ge $lb ]]; then
                 ok=0; reason="${reason:+$reason; }order '$a' before '$b' not seen"
             fi
         elif [[ $pat == !* ]]; then
-            if grep -q -- "${pat:1}" "$log"; then
+            if grep -a -q -- "${pat:1}" "$log"; then
                 ok=0; reason="${reason:+$reason; }unexpected '${pat:1}'"
             fi
-        elif ! grep -q -- "$pat" "$log"; then
+        elif ! grep -a -q -- "$pat" "$log"; then
             ok=0; reason="${reason:+$reason; }missing '$pat'"
         fi
     done

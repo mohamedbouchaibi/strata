@@ -107,8 +107,10 @@ platform          OpenSBI, QEMU virt: UART, CLINT/PLIC, VirtIO block/net/gpu/inp
   through their `STDOUT` capability; one message is printed whole, so lines
   from different programs do not mix. Input is line-buffered with echo and
   backspace; a line goes to whoever asked for one with an `'R'` message.
-- Kernel messages go through the firmware's console (SBI) while the driver
-  owns the UART. The driver can be preempted halfway through a line, so the
+- Kernel messages go through the firmware's console while the driver owns
+  the UART: the SBI debug console (DBCN, an SBI 2.0 extension) where the
+  firmware has it, else the legacy `console_putchar`. With neither, the
+  kernel writes the UART itself, at the same safe points described next. The driver can be preempted halfway through a line, so the
   kernel holds its own output in a buffer and writes it only when the
   scheduler sees the driver blocked, i.e. between its writes. A panic writes
   immediately.

@@ -7,6 +7,16 @@ const EXT_BASE: usize = 0x10;
 const EXT_TIME: usize = 0x5449_4D45;
 const EXT_SRST: usize = 0x5352_5354;
 const EXT_DBCN: usize = 0x4442_434E;
+/// Legacy console_putchar (SBI v0.1), still provided by OpenSBI.
+const EXT_LEGACY_PUTCHAR: usize = 0x01;
+
+const CONSOLE_UNKNOWN: usize = 0;
+const CONSOLE_DBCN: usize = 1;
+const CONSOLE_LEGACY: usize = 2;
+const CONSOLE_NONE: usize = 3;
+
+/// Which firmware console exists, probed on first use.
+static CONSOLE: AtomicUsize = AtomicUsize::new(CONSOLE_UNKNOWN);
 
 /// Base of QEMU's sifive_test device, from the device tree; 0 if absent.
 static TEST_DEVICE: AtomicUsize = AtomicUsize::new(0);
@@ -64,10 +74,49 @@ pub fn has_srst() -> bool {
     probe_extension(EXT_SRST)
 }
 
-/// SBI debug console (DBCN, SBI 2.0+). Used for output before the UART is
-/// known from the device tree.
+fn console_kind() -> usize {
+    let k = CONSOLE.load(Ordering::Relaxed);
+    if k != CONSOLE_UNKNOWN {
+        return k;
+    }
+    let k = if probe_extension(EXT_DBCN) {
+        CONSOLE_DBCN
+    } else if probe_extension(EXT_LEGACY_PUTCHAR) {
+        CONSOLE_LEGACY
+    } else {
+        CONSOLE_NONE
+    };
+    CONSOLE.store(k, Ordering::Relaxed);
+    k
+}
+
+/// Whether the firmware offers a console the kernel can write to.
+pub fn has_console() -> bool {
+    console_kind() != CONSOLE_NONE
+}
+
+pub fn console_name() -> &'static str {
+    match console_kind() {
+        CONSOLE_DBCN => "debug console (DBCN)",
+        CONSOLE_LEGACY => "legacy console_putchar",
+        _ => "none",
+    }
+}
+
+/// Writes one byte to the firmware console: the debug console extension
+/// (DBCN, SBI 2.0+) if present, else the legacy console_putchar, for
+/// firmware without DBCN. Dropped if neither exists.
+/// Used before the UART is known and while a user-space driver owns it.
 pub fn debug_console_write_byte(b: u8) {
-    call(EXT_DBCN, 2, b as usize, 0);
+    match console_kind() {
+        CONSOLE_DBCN => {
+            call(EXT_DBCN, 2, b as usize, 0);
+        }
+        CONSOLE_LEGACY => {
+            call(EXT_LEGACY_PUTCHAR, 0, b as usize, 0);
+        }
+        _ => {}
+    }
 }
 
 /// Programs the next supervisor timer interrupt and clears any pending one.
