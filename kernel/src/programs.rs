@@ -7,7 +7,7 @@
 //! console instead of the UART. Every other program gets, as initial handle
 //! 0, a send-only capability to the console's endpoint badged with its pid.
 
-use crate::object::IrqLine;
+use crate::object::{Device, IrqLine};
 use crate::{console, memory, plic, println, process};
 use kcore::abi::initial_handle;
 use kcore::cap::{Cap, Kind, Object, Rights};
@@ -113,11 +113,12 @@ fn start_console(p: &Platform) -> usize {
     let irq = p.uart_irq.expect("UART has no interrupt");
     assert!(p.plic.is_some(), "device tree has no PLIC");
     let (name, elf) = CONSOLE;
-    let pid = process::spawn(name, elf, true).unwrap_or_else(|e| panic!("spawn {name}: {e:?}"));
+    let pid =
+        process::spawn(name, elf, true, 0).unwrap_or_else(|e| panic!("spawn {name}: {e:?}"));
     process::with_kernel(|k| {
         let ep = k.objects.new_endpoint();
         let n = k.objects.new_notification();
-        k.objects.devices.push(uart);
+        let dev = k.objects.new_device(Device::Mmio(uart));
         k.objects.irqs.push(IrqLine {
             irq,
             notification: n,
@@ -130,10 +131,7 @@ fn start_console(p: &Platform) -> usize {
             k,
             pid,
             1,
-            cap(
-                id(Kind::DeviceMemory, (k.objects.devices.len() - 1) as u32),
-                RW,
-            ),
+            cap(id(Kind::DeviceMemory, dev), RW),
         );
         give(
             k,
@@ -158,14 +156,14 @@ fn start_console(p: &Platform) -> usize {
     pid
 }
 
-pub fn run_boot_programs(p: &Platform) {
+pub fn run_boot_programs(p: &Platform, _disk: Option<kcore::fdt::VirtioMmio>) {
     let before = frame_balance();
     let large_before = memory::heap_stats().large_live_frames;
     let console_pid = start_console(p);
     let mut cap_check = 0;
     for &(name, elf, extra) in BOOT {
         let pid =
-            process::spawn(name, elf, false).unwrap_or_else(|e| panic!("spawn {name}: {e:?}"));
+            process::spawn(name, elf, false, 0).unwrap_or_else(|e| panic!("spawn {name}: {e:?}"));
         process::with_kernel(|k| {
             let h = k
                 .grant_derived(
@@ -239,8 +237,12 @@ pub fn run_boot_programs(p: &Platform) {
     console::end_deferral();
     let s = process::collect();
     println!(
-        "proc: all processes finished: {} exited, {} killed, {} daemon stopped, {} preemptions",
-        s.exited, s.killed, s.stopped, s.preemptions
+        "proc: all processes finished: {} exited, {} killed, {} daemon{} stopped, {} preemptions",
+        s.exited,
+        s.killed,
+        s.stopped,
+        if s.stopped == 1 { "" } else { "s" },
+        s.preemptions
     );
     println!("cap: no capabilities or objects outlived their processes");
     let after = frame_balance();

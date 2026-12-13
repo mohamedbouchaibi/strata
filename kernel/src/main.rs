@@ -16,6 +16,7 @@ mod sync;
 mod syscall;
 mod timer;
 mod trap;
+mod virtio;
 
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -45,6 +46,12 @@ extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
         println!("dtb: uart ns16550a at {:#x}", u.base);
     }
     println!("dtb: timebase {} Hz", timer::timebase_hz());
+    if !platform.bootargs().is_empty() {
+        println!(
+            "boot: args \"{}\"",
+            core::str::from_utf8(platform.bootargs()).unwrap_or("(not UTF-8)")
+        );
+    }
 
     let k = memory::kernel_layout();
     println!(
@@ -75,9 +82,11 @@ extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
         println!("plic: {:#x}", plic.base);
     }
 
+    let disk = virtio::find_block(&platform);
+
     selftest::run();
     selftest::run_negative();
-    programs::run_boot_programs(&platform);
+    programs::run_boot_programs(&platform, disk);
 
     println!("STRATA BOOT OK");
     sbi::shutdown(false)

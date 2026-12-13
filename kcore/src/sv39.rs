@@ -19,6 +19,10 @@ pub const PTE_U: u64 = 1 << 4;
 pub const PTE_G: u64 = 1 << 5;
 pub const PTE_A: u64 = 1 << 6;
 pub const PTE_D: u64 = 1 << 7;
+/// Software bit (one of the two RSW bits): the leaf maps memory this table
+/// does not own, such as device registers or a DMA buffer that belongs to a
+/// kernel object. `teardown` unmaps such pages without reporting them.
+pub const PTE_SHARED: u64 = 1 << 8;
 
 const PERM_MASK: u64 = PTE_R | PTE_W | PTE_X | PTE_U | PTE_G;
 const ENTRIES: usize = 512;
@@ -64,7 +68,7 @@ fn is_leaf(pte: u64) -> bool {
 
 pub fn check_leaf_flags(flags: u64) -> Result<(), MapError> {
     let rwx = flags & (PTE_R | PTE_W | PTE_X);
-    if flags & !PERM_MASK != 0
+    if flags & !(PERM_MASK | PTE_SHARED) != 0
         || rwx == 0
         || (flags & PTE_W != 0 && flags & PTE_R == 0)
         || (flags & PTE_W != 0 && flags & PTE_X != 0)
@@ -105,8 +109,8 @@ impl PageTable {
     }
 
     /// Frees everything reachable from root `slots`: calls `free(pa, false)`
-    /// for each 4 KiB leaf page and `free(pa, true)` for each intermediate
-    /// table, then clears those root entries. The root table itself is not
+    /// for each 4 KiB leaf page not marked `PTE_SHARED` and `free(pa, true)`
+    /// for each intermediate table, then clears those root entries. The root table itself is not
     /// freed. Superpage leaves are reported as their base address and are a
     /// caller error in practice (this module never creates them).
     pub fn teardown(
@@ -134,7 +138,9 @@ impl PageTable {
     ) {
         let pa = pte_pa(pte);
         if is_leaf(pte) || level == 0 {
-            free(pa, false);
+            if pte & PTE_SHARED == 0 {
+                free(pa, false);
+            }
             return;
         }
         for j in 0..ENTRIES {
@@ -468,6 +474,14 @@ mod tests {
         }
         user.map(&mut m, ua + 0x4000_0000, 0x9100_0000, PTE_R | PTE_U)
             .unwrap();
+        // A shared page (device or DMA memory) is unmapped but not reported.
+        user.map(
+            &mut m,
+            ua + 0x4000_1000,
+            0x1000_1000,
+            RW | PTE_U | PTE_SHARED,
+        )
+        .unwrap();
         assert_eq!(kernel.translate(&mut m, ua), None);
         let mut leaves = Vec::new();
         let mut tables = 0;

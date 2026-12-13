@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["kernel", "kcore"]
+members = ["kernel", "kcore", "fs"]
+default-members = ["kernel", "kcore", "fs"]
 # User programs are a separate workspace built by kernel/build.rs.
 exclude = ["user"]
 

@@ -1,0 +1,12 @@
+[package]
+name = "strata-fs"
+description = "Strata's on-disk filesystem, shared by the fs service and host tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "sfs"
+
+[dependencies]
+strata-kcore = { path = "../kcore" }
