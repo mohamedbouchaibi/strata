@@ -18,7 +18,7 @@ Status key: **done**, **in progress**, **not started**.
 | 0.7 graphical         | 9      | multiple windows driven by keyboard and mouse; edit and save a document; browse files; launch terminal programs |
 | 0.9 workstation       | 10–11  | practical development workflow; package install; reproducible project environments |
 
-Release 0.1's criterion is met as of Phase 4 (local test runs).
+Release 0.1's criterion is met as of Phase 4 (local runs and CI).
 
 ## Phase 1: Boot, UART, panic, traps. **done** (2026-12-09)
 
@@ -35,8 +35,9 @@ Phase 2 resolved the hardcoded addresses and the missing stack guard below.
 - [x] Unhandled exceptions panic with decoded cause, `sepc`, `stval`.
 - [x] Smoke test: one positive and two negative QEMU boots, each under a timeout.
 
-Verified locally on macOS arm64, QEMU 11.1.4 / OpenSBI v1.8.1. The CI workflow
-has not yet run on GitHub (no remote configured).
+Verified locally on macOS arm64, QEMU 11.1.4 / OpenSBI v1.8.1. CI has passed on
+GitHub (ubuntu-24.04 and macos-15) since 2026-12-13; the first runs failed on
+test-harness problems described under Phase 4.
 
 Known limitations, carried forward:
 
@@ -68,7 +69,8 @@ Known limitations, carried forward:
       tables, including a single-byte-corruption sweep of the DTB parser and
       randomised model-checked sequences for the allocators.
 
-Verified locally on macOS arm64 (QEMU 11.1.4, OpenSBI v1.8.1). CI not yet run.
+Verified locally on macOS arm64 (QEMU 11.1.4, OpenSBI v1.8.1). CI passes since
+2026-12-13.
 
 Known limitations, carried forward:
 
@@ -109,7 +111,7 @@ Known limitations, carried forward:
       with the cause reported; the rest run to completion.
 - [x] All frames are returned after every process exits (checked at boot).
 
-Verified locally on macOS arm64. CI not yet run.
+Verified locally on macOS arm64. CI passes since 2026-12-13.
 
 Known limitations, carried forward:
 
@@ -148,7 +150,8 @@ Known limitations, carried forward:
       after the run (checked at boot).
 
 Verified locally on macOS arm64 (QEMU 11.1.4, OpenSBI v1.8.1): 47 host tests,
-7 smoke cases, the full smoke suite repeated 3 times without a failure.
+7 smoke cases, the full smoke suite repeated without a failure. CI passed on
+ubuntu-24.04 (QEMU's OpenSBI 1.3) and macos-15 on 2026-12-13.
 
 Fixed along the way: the kernel stopped the console driver while it still held
 a line from a program that had just exited (the smoke test caught the missing
