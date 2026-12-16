@@ -58,7 +58,7 @@ fn put_bytes(s: &[u8]) {
 }
 
 fn main() -> i32 {
-    if sys::map_device(DEV, UART) != 0 {
+    if sys::map_device(DEV, UART).is_err() {
         sys::console_write(LOG, b"console: cannot map the uart\n");
         return 1;
     }
@@ -80,6 +80,10 @@ fn main() -> i32 {
             Ok(m) => m,
             Err(_) => return 1,
         };
+        // The console answers no calls; refusing one tells the caller.
+        if m.reply != 0 {
+            sys::cap_delete(m.reply);
+        }
         if m.kind == RECV_NOTIFICATION {
             while rd(LSR) & LSR_DATA_READY != 0 {
                 let c = rd(RBR);

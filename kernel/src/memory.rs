@@ -327,16 +327,15 @@ pub fn translate_in(pt: &PageTable, va: usize) -> Option<(usize, u64)> {
     pt.translate(&mut IdentityTables, va)
 }
 
-/// Frees every user page, every user page-table page and the root. Device
-/// pages (outside the RAM span) are unmapped but not freed.
+/// Frees every user page, every user page-table page and the root. Shared
+/// pages (device registers, mapped with PTE_SHARED) belong to kernel
+/// objects and are only unmapped.
 pub fn destroy_user_page_table(mut pt: PageTable) {
     let mut frames = FRAMES.lock();
     let fa = frames.as_mut().expect("frame allocator");
-    pt.teardown(&mut IdentityTables, USER_ROOT_SLOTS, |pa, is_table| {
-        if is_table || fa.in_span(pa) {
-            fa.free(pa)
-                .unwrap_or_else(|e| panic!("free user frame {pa:#x}: {e:?}"))
-        }
+    pt.teardown(&mut IdentityTables, USER_ROOT_SLOTS, |pa, _| {
+        fa.free(pa)
+            .unwrap_or_else(|e| panic!("free user frame {pa:#x}: {e:?}"))
     });
     fa.free(pt.root())
         .unwrap_or_else(|e| panic!("free root {:#x}: {e:?}", pt.root()));

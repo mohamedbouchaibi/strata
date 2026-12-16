@@ -20,6 +20,9 @@ const TOKEN_NOP: u32 = 4;
 const TOKEN_END: u32 = 9;
 const MAX_DEPTH: usize = 16;
 pub const MAX_REGIONS: usize = 16;
+pub const MAX_VIRTIO: usize = 16;
+/// Longest `/chosen/bootargs` accepted, without the terminating NUL.
+pub const MAX_BOOTARGS: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FdtError {
@@ -68,6 +71,13 @@ impl RegionList {
     }
 }
 
+/// A `virtio,mmio` transport: its register window and PLIC source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtioMmio {
+    pub region: Region,
+    pub irq: u32,
+}
+
 /// What the kernel learns about the machine from the device tree.
 #[derive(Debug, Clone, Copy)]
 pub struct Platform {
@@ -82,6 +92,23 @@ pub struct Platform {
     pub plic: Option<Region>,
     /// Size of the blob itself, so the kernel can reserve it.
     pub total_size: usize,
+    virtio: [VirtioMmio; MAX_VIRTIO],
+    virtio_count: usize,
+    bootargs: [u8; MAX_BOOTARGS],
+    bootargs_len: usize,
+}
+
+impl Platform {
+    /// `virtio,mmio` nodes that have both `reg` and `interrupts`, in tree
+    /// order.
+    pub fn virtio(&self) -> &[VirtioMmio] {
+        &self.virtio[..self.virtio_count]
+    }
+
+    /// The kernel command line (`/chosen/bootargs`), empty if absent.
+    pub fn bootargs(&self) -> &[u8] {
+        &self.bootargs[..self.bootargs_len]
+    }
 }
 
 fn be32(b: &[u8], off: usize) -> Result<u32, FdtError> {
@@ -121,6 +148,7 @@ pub fn total_size(header: &[u8]) -> Result<usize, FdtError> {
 const COMPAT_UART: u8 = 1 << 0;
 const COMPAT_TEST: u8 = 1 << 1;
 const COMPAT_PLIC: u8 = 1 << 2;
+const COMPAT_VIRTIO_MMIO: u8 = 1 << 3;
 
 #[derive(Clone, Copy)]
 struct Node<'a> {
@@ -129,6 +157,7 @@ struct Node<'a> {
     size_cells: u32,
     is_cpus: bool,
     is_reserved_memory: bool,
+    is_chosen: bool,
     parent_is_cpus: bool,
     parent_is_reserved_memory: bool,
     is_memory: bool,
@@ -136,6 +165,7 @@ struct Node<'a> {
     reg: Option<&'a [u8]>,
     interrupts: Option<&'a [u8]>,
     timebase: Option<u64>,
+    bootargs: Option<&'a [u8]>,
 }
 
 impl Node<'_> {
@@ -144,6 +174,7 @@ impl Node<'_> {
         size_cells: 1,
         is_cpus: false,
         is_reserved_memory: false,
+        is_chosen: false,
         parent_is_cpus: false,
         parent_is_reserved_memory: false,
         is_memory: false,
@@ -151,6 +182,7 @@ impl Node<'_> {
         reg: None,
         interrupts: None,
         timebase: None,
+        bootargs: None,
     };
 }
 
@@ -223,6 +255,29 @@ fn record(p: &mut Platform, node: &Node, parent: &Node) -> Result<(), FdtError> 
     if node.compat & COMPAT_PLIC != 0 && p.plic.is_none() {
         p.plic = first_reg(node.reg, ac, sc)?;
     }
+    if node.compat & COMPAT_VIRTIO_MMIO != 0 {
+        let region = first_reg(node.reg, ac, sc)?;
+        let irq = match node.interrupts {
+            Some(v) if v.len() >= 4 => Some(be32(v, 0)?),
+            _ => None,
+        };
+        if let (Some(region), Some(irq)) = (region, irq) {
+            let slot = p
+                .virtio
+                .get_mut(p.virtio_count)
+                .ok_or(FdtError::TooManyRegions)?;
+            *slot = VirtioMmio { region, irq };
+            p.virtio_count += 1;
+        }
+    }
+    if node.is_chosen {
+        if let Some(v) = node.bootargs {
+            let s = v.split(|&c| c == 0).next().unwrap_or(&[]);
+            let dst = p.bootargs.get_mut(..s.len()).ok_or(FdtError::BadProperty)?;
+            dst.copy_from_slice(s);
+            p.bootargs_len = s.len();
+        }
+    }
     if (node.is_cpus || node.parent_is_cpus) && p.timebase_hz.is_none() {
         p.timebase_hz = node.timebase;
     }
@@ -259,6 +314,13 @@ pub fn parse(blob: &[u8]) -> Result<Platform, FdtError> {
         test_device: None,
         plic: None,
         total_size: total,
+        virtio: [VirtioMmio {
+            region: Region { base: 0, size: 0 },
+            irq: 0,
+        }; MAX_VIRTIO],
+        virtio_count: 0,
+        bootargs: [0; MAX_BOOTARGS],
+        bootargs_len: 0,
     };
 
     let mut off = be32(blob, 16)? as usize;
@@ -289,6 +351,7 @@ pub fn parse(blob: &[u8]) -> Result<Platform, FdtError> {
                 if depth == 1 {
                     node.is_cpus = name == b"cpus";
                     node.is_reserved_memory = name == b"reserved-memory";
+                    node.is_chosen = name == b"chosen";
                 }
                 if depth > 0 {
                     node.parent_is_cpus = stack[depth - 1].is_cpus;
@@ -330,12 +393,14 @@ pub fn parse(blob: &[u8]) -> Result<Platform, FdtError> {
                                 b"ns16550a" => COMPAT_UART,
                                 b"sifive,test0" => COMPAT_TEST,
                                 b"riscv,plic0" | b"sifive,plic-1.0.0" => COMPAT_PLIC,
+                                b"virtio,mmio" => COMPAT_VIRTIO_MMIO,
                                 _ => 0,
                             };
                         }
                     }
                     b"reg" => node.reg = Some(value),
                     b"interrupts" => node.interrupts = Some(value),
+                    b"bootargs" => node.bootargs = Some(value),
                     b"timebase-frequency" => {
                         node.timebase = Some(match len {
                             4 => be32(value, 0)? as u64,
@@ -394,6 +459,22 @@ mod tests {
         // QEMU's own tree has no reservations; OpenSBI adds them at boot.
         assert!(p.reserved.as_slice().is_empty());
         assert_eq!(p.total_size, QEMU_VIRT.len());
+        // Eight virtio-mmio transports, 4 KiB apart from 0x10001000, each
+        // on PLIC source 1..8 by position.
+        assert_eq!(p.virtio().len(), 8);
+        let mut bases: Vec<u64> = p.virtio().iter().map(|v| v.region.base).collect();
+        bases.sort();
+        assert_eq!(
+            bases,
+            (1..=8)
+                .map(|i| 0x1000_0000 + i * 0x1000)
+                .collect::<Vec<_>>()
+        );
+        for v in p.virtio() {
+            assert_eq!(v.region.size, 0x1000);
+            assert_eq!(v.irq as u64, (v.region.base - 0x1000_0000) / 0x1000);
+        }
+        assert!(p.bootargs().is_empty());
     }
 
     #[test]
@@ -512,6 +593,58 @@ mod tests {
             b.extend_from_slice(&self.strings);
             b
         }
+    }
+
+    #[test]
+    fn virtio_nodes_and_bootargs() {
+        let mut b = Builder::new();
+        b.begin("")
+            .cells("#address-cells", &[2])
+            .cells("#size-cells", &[2])
+            .begin("chosen")
+            .prop("bootargs", b"fs.crash_after=7 quiet\0")
+            .end()
+            .begin("virtio_mmio@10002000")
+            .prop("compatible", b"virtio,mmio\0")
+            .cells("reg", &[0, 0x1000_2000, 0, 0x1000])
+            .cells("interrupts", &[2])
+            .end()
+            // No interrupts: not usable, skipped.
+            .begin("virtio_mmio@10003000")
+            .prop("compatible", b"virtio,mmio\0")
+            .cells("reg", &[0, 0x1000_3000, 0, 0x1000])
+            .end()
+            .end();
+        let p = parse(&b.finish()).unwrap();
+        assert_eq!(p.bootargs(), b"fs.crash_after=7 quiet");
+        assert_eq!(
+            p.virtio(),
+            &[VirtioMmio {
+                region: Region {
+                    base: 0x1000_2000,
+                    size: 0x1000
+                },
+                irq: 2
+            }]
+        );
+
+        // bootargs longer than MAX_BOOTARGS are refused, not truncated.
+        let long = std::vec![b'x'; MAX_BOOTARGS + 1];
+        let mut b = Builder::new();
+        b.begin("")
+            .begin("chosen")
+            .prop("bootargs", &long)
+            .end()
+            .end();
+        assert_eq!(parse(&b.finish()).unwrap_err(), FdtError::BadProperty);
+        // bootargs on another node are ignored.
+        let mut b = Builder::new();
+        b.begin("")
+            .begin("soc")
+            .prop("bootargs", b"nope\0")
+            .end()
+            .end();
+        assert!(parse(&b.finish()).unwrap().bootargs().is_empty());
     }
 
     #[test]

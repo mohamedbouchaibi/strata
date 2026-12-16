@@ -1,9 +1,12 @@
 //! The other end of cap-check's endpoint. For each command it checks what it
-//! received and replies with one byte: 1 if as expected, 0 if not.
+//! received and sends a verdict back on the endpoint: one byte, 1 if as
+//! expected, 0 if not. Commands sent with `call` are also answered (or
+//! refused) through their reply capability. On "exit" it exits holding an
+//! unanswered reply capability.
 #![no_std]
 #![no_main]
 
-use ulib::abi::{err, initial_handle, kind, rights};
+use ulib::abi::{err, initial_handle, kind, rights, SEND_MOVE};
 use ulib::println;
 use ulib::sys::{self, CapInfo};
 
@@ -54,7 +57,29 @@ fn main() -> i32 {
                 sys::cap_info(m.cap) == Ok(want) && sys::cap_delete(m.cap) == 0
             }
             b"stale?" => sys::cap_info(copy) == Err(err::ESTALE),
-            b"bye" => break,
+            b"echo" => {
+                m.reply != 0
+                    && sys::send(m.reply, b"echo!", 0, 0) == 0
+                    && sys::cap_info(m.reply) == Err(err::ESTALE)
+            }
+            b"c" => sys::send(m.reply, b"echo!", 0, 0) == 0,
+            b"misuse" => {
+                let r = m.reply;
+                let want = CapInfo {
+                    kind: kind::REPLY,
+                    rights: rights::SEND,
+                    badge: 0,
+                };
+                let mut b = [0u8; 4];
+                sys::cap_info(r) == Ok(want)
+                    && sys::cap_derive(r, rights::SEND, 0) == Err(err::EPERM)
+                    && sys::call(r, &mut b, 1, 0, 0).map(|x| x.len) == Err(err::EKIND)
+                    && sys::send(r, b"x", r, SEND_MOVE) == err::EINVAL
+                    && sys::send(r, b"ok", 0, 0) == 0
+            }
+            b"drop" => m.reply != 0 && sys::cap_delete(m.reply) == 0,
+            // Leave without answering; the kernel tells the caller.
+            b"exit" => break,
             _ => false,
         };
         if !good {

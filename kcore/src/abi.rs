@@ -10,7 +10,7 @@ pub const USER_ROOT_SLOTS: core::ops::Range<usize> = 128..256;
 /// The initial user stack occupies `[USER_STACK_TOP - USER_STACK_SIZE,
 /// USER_STACK_TOP)`. The page above and the page below are left unmapped.
 pub const USER_STACK_TOP: usize = USER_TOP - 0x1000;
-pub const USER_STACK_SIZE: usize = 16 * 1024;
+pub const USER_STACK_SIZE: usize = 32 * 1024;
 
 /// Handle of the i-th initial capability (slots are filled in order, first
 /// generation). By convention slot 0 is the console endpoint (SEND) for
@@ -42,11 +42,16 @@ pub mod sys {
 
     /// send(ep, buf, len, cap, flags) -> 0. Blocks until a receiver takes the
     /// message. `cap` (0 for none) is copied (needs GRANT) or, with
-    /// SEND_MOVE, moved to the receiver.
+    /// SEND_MOVE, moved to the receiver. EPIPE if no capability that can
+    /// receive on the endpoint is left.
+    ///
+    /// On a reply capability, answers the call it belongs to: never blocks,
+    /// and consumes the reply capability unless it fails.
     pub const SEND: usize = 20;
     /// recv(ep, buf, maxlen) -> len; a1 = badge or notification bits,
     /// a2 = received capability handle or 0, a3 = RECV_MESSAGE or
-    /// RECV_NOTIFICATION. Blocks.
+    /// RECV_NOTIFICATION, a4 = reply capability if the sender used `call`,
+    /// else 0. Blocks.
     pub const RECV: usize = 21;
     /// notify_signal(n, bits) -> 0
     pub const NOTIFY_SIGNAL: usize = 22;
@@ -55,10 +60,18 @@ pub mod sys {
     /// notify_bind(n) -> 0. While bound, the caller's `recv` on any endpoint
     /// also returns when the notification is signalled.
     pub const NOTIFY_BIND: usize = 24;
+    /// call(ep, buf, len, cap, flags, bufsize) -> reply length; a1 = 0,
+    /// a2 = capability sent with the reply or 0, a3 = RECV_MESSAGE.
+    /// Sends like `send`, then waits for the answer, which overwrites
+    /// `buf` (up to `bufsize` bytes, at most IPC_MAX). The receiver gets a
+    /// reply capability with the message. EPIPE if it deletes that
+    /// capability or exits without answering.
+    pub const CALL: usize = 25;
 
     /// irq_ack(irq) -> 0. Re-enables the interrupt line after handling.
     pub const IRQ_ACK: usize = 30;
-    /// map_device(dev, vaddr) -> 0. Maps the device region at vaddr.
+    /// map_device(dev, vaddr) -> physical address of the region. Maps the
+    /// device's registers at vaddr.
     pub const MAP_DEVICE: usize = 31;
 }
 
@@ -75,6 +88,7 @@ pub mod kind {
     pub const DEVICE_MEMORY: usize = 3;
     pub const IRQ: usize = 4;
     pub const DEBUG_LOG: usize = 5;
+    pub const REPLY: usize = 6;
 }
 
 /// Rights bits (same as kcore::cap::Rights).
@@ -103,6 +117,53 @@ pub mod err {
     pub const ENOSPC: isize = -8;
     /// Resource already in use (e.g. notification already bound).
     pub const EBUSY: isize = -9;
+    /// The other side is gone: nothing can receive on the endpoint any
+    /// more, or a call's reply capability was deleted or its holder exited.
+    pub const EPIPE: isize = -10;
+
+    // Errors for services to return, numbered after the kernel's so that
+    // one code means one thing everywhere.
+    pub const ENOENT: isize = -11;
+    pub const EEXIST: isize = -12;
+    pub const ENOTDIR: isize = -13;
+    pub const EISDIR: isize = -14;
+    pub const ENOTEMPTY: isize = -15;
+    pub const ENAMETOOLONG: isize = -16;
+    /// Device error, or data that failed its checksum.
+    pub const EIO: isize = -17;
+    /// The filesystem is mounted read-only.
+    pub const EROFS: isize = -18;
+    /// Write or truncate past the largest file size.
+    pub const EFBIG: isize = -19;
+    /// Malformed request.
+    pub const EBADMSG: isize = -20;
+
+    /// Short description of an error code.
+    pub fn name(e: isize) -> &'static str {
+        match e {
+            ENOSYS => "no such system call",
+            EFAULT => "bad address",
+            EINVAL => "invalid argument",
+            EBADH => "bad handle",
+            ESTALE => "stale handle",
+            EKIND => "wrong kind of capability",
+            EPERM => "permission denied",
+            ENOSPC => "no space left",
+            EBUSY => "busy",
+            EPIPE => "peer gone",
+            ENOENT => "no such file or directory",
+            EEXIST => "already exists",
+            ENOTDIR => "not a directory",
+            EISDIR => "is a directory",
+            ENOTEMPTY => "directory not empty",
+            ENAMETOOLONG => "name too long",
+            EIO => "I/O error",
+            EROFS => "read-only filesystem",
+            EFBIG => "file too large",
+            EBADMSG => "bad request",
+            _ => "unknown error",
+        }
+    }
 }
 
 /// Largest buffer `console_write` accepts.

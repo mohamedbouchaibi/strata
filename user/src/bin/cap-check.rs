@@ -1,7 +1,7 @@
 //! Exercises capabilities from user space: handle validation, kind and
-//! rights checks, derivation, IPC argument checks, notifications, and copy,
-//! move and revocation across processes, with cap-peer at the other end of
-//! the endpoint.
+//! rights checks, derivation, IPC argument checks, notifications, copy,
+//! move and revocation across processes, and call/reply, with cap-peer at
+//! the other end of the endpoint.
 #![no_std]
 #![no_main]
 
@@ -106,7 +106,7 @@ fn main() -> i32 {
     t.eq(
         "map_device with a notification",
         sys::map_device(NOTE, 0x30_0000_0000),
-        err::EKIND,
+        Err(err::EKIND),
     );
     t.eq(
         "console_write with an endpoint",
@@ -195,6 +195,7 @@ fn main() -> i32 {
         badge: 4,
         cap: 0,
         kind: RECV_NOTIFICATION,
+        reply: 0,
     };
     t.eq(
         "recv returns the notification",
@@ -227,7 +228,65 @@ fn main() -> i32 {
     );
     t.eq("ask peer", sys::send(EP, b"stale?", 0, 0), 0);
     t.peer_says("peer's copy is gone");
-    t.eq("bye", sys::send(EP, b"bye", 0, 0), 0);
+
+    // Call and reply.
+    let mut cb = [0u8; 16];
+    cb[..4].copy_from_slice(b"echo");
+    let r = sys::call(EP, &mut cb, 4, 0, 0).map(|m| (m.len, m.cap, m.kind));
+    t.eq("call", r, Ok((5, 0, RECV_MESSAGE)));
+    t.eq("answer", &cb[..5], b"echo!");
+    t.peer_says("peer's reply capability is used up");
+    let mut short = [b'c'; 2];
+    let r = sys::call(EP, &mut short, 1, 0, 0).map(|m| m.len);
+    t.eq("answer cut to the caller's buffer", r, Ok(2));
+    t.eq("cut answer", &short, b"ec");
+    t.peer_says("peer answered the short call");
+    cb[..6].copy_from_slice(b"misuse");
+    let r = sys::call(EP, &mut cb, 6, 0, 0).map(|m| m.len);
+    t.eq("reply capability rules", (r, &cb[..2]), (Ok(2), &b"ok"[..]));
+    t.peer_says("peer checked its reply capability");
+    cb[..4].copy_from_slice(b"drop");
+    t.eq(
+        "reply capability deleted unanswered",
+        sys::call(EP, &mut cb, 4, 0, 0).map(|m| m.len),
+        Err(err::EPIPE),
+    );
+    t.peer_says("peer dropped the reply capability");
+    t.eq(
+        "call with a notification",
+        sys::call(NOTE, &mut cb, 1, 0, 0).map(|m| m.len),
+        Err(err::EKIND),
+    );
+    t.eq(
+        "call with a kernel reply buffer",
+        sys::syscall6(nr::CALL, [EP, KERNEL_ADDR, 0, 0, 0, 8])[0] as isize,
+        err::EFAULT,
+    );
+    // The peer exits holding a reply capability: the caller is told.
+    cb[..4].copy_from_slice(b"exit");
+    t.eq(
+        "callee exits without answering",
+        sys::call(EP, &mut cb, 4, 0, 0).map(|m| m.len),
+        Err(err::EPIPE),
+    );
+    // With no capability left that can receive on the endpoint, send and
+    // call fail at once instead of blocking forever.
+    let s = sys::cap_derive(EP, rights::SEND, 0).unwrap_or(0);
+    t.eq(
+        "delete the last receiving capability",
+        sys::cap_delete(EP),
+        0,
+    );
+    t.eq(
+        "send with no receiver",
+        sys::send(s, b"x", 0, 0),
+        err::EPIPE,
+    );
+    t.eq(
+        "call with no receiver",
+        sys::call(s, &mut cb, 1, 0, 0).map(|m| m.len),
+        Err(err::EPIPE),
+    );
 
     if t.failed == 0 {
         println!("cap-check: ok ({} checks)", t.run);

@@ -82,6 +82,16 @@ pub enum Wait {
         ep: u32,
         badge: u64,
     },
+    /// In `call`, message not yet taken.
+    Call {
+        ep: u32,
+        badge: u64,
+    },
+    /// In `call`, message taken; waiting for an answer through reply object
+    /// `reply`.
+    Reply {
+        reply: u32,
+    },
     Recv {
         ep: u32,
     },
@@ -223,6 +233,7 @@ impl Kernel {
             r[11] = bits as usize;
             r[12] = 0;
             r[13] = RECV_NOTIFICATION;
+            r[14] = 0;
             self.wake(b);
         }
     }
@@ -231,15 +242,39 @@ impl Kernel {
     fn unqueue(&mut self, i: usize) {
         match self.procs[i].wait {
             Wait::None => {}
-            Wait::Send { ep, .. } => self.objects.endpoint(ep).senders.retain(|&x| x != i),
+            Wait::Send { ep, .. } | Wait::Call { ep, .. } => {
+                self.objects.endpoint(ep).senders.retain(|&x| x != i)
+            }
+            Wait::Reply { reply } => self.objects.reply(reply).caller = None,
             Wait::Recv { ep } => self.objects.endpoint(ep).receivers.retain(|&x| x != i),
             Wait::Notify { n } => self.objects.notification(n).waiter = None,
         }
         self.procs[i].wait = Wait::None;
     }
 
+    /// Wakes, with EPIPE, every process waiting to send on endpoint `o` once
+    /// no capability that could receive on it is left. Called whenever
+    /// capabilities to an endpoint may have been removed.
+    pub fn check_receivers(&mut self, o: Object) {
+        if o.kind != Kind::Endpoint {
+            return;
+        }
+        let Some(Some(ep)) = self.objects.endpoints.get(o.id as usize) else {
+            return;
+        };
+        if ep.senders.is_empty() || self.caps.holds(o, Rights::RECV) {
+            return;
+        }
+        let senders = core::mem::take(&mut self.objects.endpoint(o.id).senders);
+        for s in senders {
+            self.procs[s].wait = Wait::None;
+            self.fail(s, err::EPIPE);
+        }
+    }
+
     /// Destroys an object whose last capability is gone. Processes still
-    /// blocked on it are woken with ESTALE.
+    /// blocked on an endpoint or notification are woken with ESTALE; a
+    /// caller still waiting on a reply object with EPIPE.
     pub fn destroy(&mut self, o: Object) {
         match o.kind {
             Kind::Endpoint => {
@@ -263,8 +298,23 @@ impl Kernel {
                     self.procs[b].bound = None;
                 }
             }
-            // Device memory, interrupt lines and the debug log are fixed.
-            Kind::DeviceMemory | Kind::Irq | Kind::DebugLog => {}
+            Kind::DeviceMemory => {
+                self.objects.devices[o.id as usize]
+                    .take()
+                    .expect("device memory destroyed twice");
+            }
+            Kind::Reply => {
+                let r = self.objects.replies[o.id as usize]
+                    .take()
+                    .expect("reply object destroyed twice");
+                if let Some(c) = r.caller {
+                    debug_assert_eq!(self.procs[c].wait, Wait::Reply { reply: o.id });
+                    self.procs[c].wait = Wait::None;
+                    self.fail(c, err::EPIPE);
+                }
+            }
+            // Interrupt lines and the debug log are fixed.
+            Kind::Irq | Kind::DebugLog => {}
         }
     }
 
@@ -365,8 +415,14 @@ fn load_image(pt: &mut PageTable, file: &[u8], image: &elf::Image) -> Result<(),
     Ok(())
 }
 
-/// Creates a process from an ELF image. It runs when the scheduler next runs.
-pub fn spawn(name: &'static str, file: &[u8], daemon: bool) -> Result<usize, SpawnError> {
+/// Creates a process from an ELF image. It runs when the scheduler next
+/// runs, with `arg` in a0.
+pub fn spawn(
+    name: &'static str,
+    file: &[u8],
+    daemon: bool,
+    arg: usize,
+) -> Result<usize, SpawnError> {
     let image = elf::parse(file, USER_BASE..USER_TOP).map_err(SpawnError::Elf)?;
     let mut pt = memory::new_user_page_table().ok_or(SpawnError::OutOfMemory)?;
     if let Err(e) = load_image(&mut pt, file, &image) {
@@ -409,6 +465,7 @@ pub fn spawn(name: &'static str, file: &[u8], daemon: bool) -> Result<usize, Spa
         kstack,
     });
     p.ctx.regs[2] = USER_STACK_TOP;
+    p.ctx.regs[10] = arg;
     p.switch.ra = thread_start as *const () as usize;
     p.switch.sp = kstack_top;
     s.procs.push(p);
@@ -523,10 +580,21 @@ fn reap(k: &mut Kernel, i: usize) {
         k.objects.notification(n).bound = None;
     }
     let table = k.procs[i].table;
+    // Endpoints this process could receive on: without its capabilities,
+    // processes waiting to send there may have no receiver left.
+    let receiving: Vec<Object> = k
+        .caps
+        .entries(table)
+        .filter(|(_, c)| c.object.kind == Kind::Endpoint && c.rights.contains(Rights::RECV))
+        .map(|(_, c)| c.object)
+        .collect();
     let mut dead = Vec::new();
     k.caps.clear_table(table, |o| dead.push(o));
     for o in dead {
         k.destroy(o);
+    }
+    for o in receiving {
+        k.check_receivers(o);
     }
     k.table_used[table] = false;
     let p = &mut k.procs[i];

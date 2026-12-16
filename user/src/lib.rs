@@ -23,12 +23,12 @@ pub mod sys {
     use core::arch::asm;
     use kcore::abi::sys;
 
-    /// Raw system call: five arguments in a0..a4, results from a0..a3.
+    /// Raw system call: six arguments in a0..a5, results from a0..a4.
     #[inline(always)]
-    pub fn syscall5(n: usize, a: [usize; 5]) -> [usize; 4] {
-        let (r0, r1, r2, r3);
+    pub fn syscall6(n: usize, a: [usize; 6]) -> [usize; 5] {
+        let (r0, r1, r2, r3, r4);
         // SAFETY: ecall into the kernel, which preserves every register
-        // except the results in a0..a3. Memory reachable from the arguments
+        // except the results in a0..a4. Memory reachable from the arguments
         // may be read or written (no `nomem`).
         unsafe {
             asm!("ecall",
@@ -36,15 +36,20 @@ pub mod sys {
                 inlateout("a1") a[1] => r1,
                 inlateout("a2") a[2] => r2,
                 inlateout("a3") a[3] => r3,
-                in("a4") a[4],
+                inlateout("a4") a[4] => r4,
+                in("a5") a[5],
                 in("a7") n,
                 options(nostack));
         }
-        [r0, r1, r2, r3]
+        [r0, r1, r2, r3, r4]
+    }
+
+    pub fn syscall5(n: usize, a: [usize; 5]) -> [usize; 5] {
+        syscall6(n, [a[0], a[1], a[2], a[3], a[4], 0])
     }
 
     pub fn syscall(n: usize, a0: usize, a1: usize, a2: usize) -> isize {
-        syscall5(n, [a0, a1, a2, 0, 0])[0] as isize
+        syscall6(n, [a0, a1, a2, 0, 0, 0])[0] as isize
     }
 
     fn res(v: usize) -> Result<usize, isize> {
@@ -94,6 +99,12 @@ pub mod sys {
         })
     }
 
+    /// Size in bytes of the region behind a device-memory capability.
+    pub fn device_size(h: usize) -> Result<usize, isize> {
+        let r = syscall5(sys::CAP_INFO, [h, 0, 0, 0, 0]);
+        res(r[0]).map(|_| r[3])
+    }
+
     /// New capability in the caller's table with `rights` (a subset) and,
     /// if the source is unbadged, `badge` (0 keeps the source's badge).
     pub fn cap_derive(h: usize, rights: usize, badge: u64) -> Result<usize, isize> {
@@ -128,6 +139,9 @@ pub mod sys {
         pub cap: usize,
         /// `abi::RECV_MESSAGE` or `abi::RECV_NOTIFICATION`.
         pub kind: usize,
+        /// Reply capability if the sender used `call`, else 0. Sending on
+        /// it answers the call; delete it to refuse (the caller gets EPIPE).
+        pub reply: usize,
     }
 
     pub fn recv(ep: usize, buf: &mut [u8]) -> Result<Msg, isize> {
@@ -137,6 +151,30 @@ pub mod sys {
             badge: r[1] as u64,
             cap: r[2],
             kind: r[3],
+            reply: r[4],
+        })
+    }
+
+    /// Sends `buf[..len]` (and `cap`) on `ep` and waits for the answer,
+    /// which overwrites `buf`. Returns the answer's length and capability.
+    pub fn call(
+        ep: usize,
+        buf: &mut [u8],
+        len: usize,
+        cap: usize,
+        flags: usize,
+    ) -> Result<Msg, isize> {
+        assert!(len <= buf.len(), "call: message longer than its buffer");
+        let r = syscall6(
+            sys::CALL,
+            [ep, buf.as_mut_ptr() as usize, len, cap, flags, buf.len()],
+        );
+        res(r[0]).map(|len| Msg {
+            len,
+            badge: r[1] as u64,
+            cap: r[2],
+            kind: r[3],
+            reply: 0,
         })
     }
 
@@ -156,8 +194,9 @@ pub mod sys {
         syscall(sys::IRQ_ACK, irq, 0, 0)
     }
 
-    pub fn map_device(dev: usize, va: usize) -> isize {
-        syscall(sys::MAP_DEVICE, dev, va, 0)
+    /// Maps device memory at `va`; returns its physical address.
+    pub fn map_device(dev: usize, va: usize) -> Result<usize, isize> {
+        res(syscall(sys::MAP_DEVICE, dev, va, 0) as usize)
     }
 }
 

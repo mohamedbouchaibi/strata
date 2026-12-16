@@ -45,6 +45,12 @@ extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
         println!("dtb: uart ns16550a at {:#x}", u.base);
     }
     println!("dtb: timebase {} Hz", timer::timebase_hz());
+    if !platform.bootargs().is_empty() {
+        println!(
+            "boot: args \"{}\"",
+            core::str::from_utf8(platform.bootargs()).unwrap_or("(not UTF-8)")
+        );
+    }
 
     let k = memory::kernel_layout();
     println!(

@@ -68,6 +68,8 @@ pub enum Kind {
     DeviceMemory,
     Irq,
     DebugLog,
+    /// One-shot right to answer a `call`; created by the kernel.
+    Reply,
 }
 
 impl Kind {
@@ -79,6 +81,7 @@ impl Kind {
             Kind::DeviceMemory => 3,
             Kind::Irq => 4,
             Kind::DebugLog => 5,
+            Kind::Reply => 6,
         }
     }
 }
@@ -306,6 +309,13 @@ impl<const T: usize, const S: usize, const N: usize> CapSpace<T, S, N> {
         self.place(to_table, node)
     }
 
+    /// Whether any capability to `object` carries all of `rights`.
+    pub fn holds(&self, object: Object, rights: Rights) -> bool {
+        self.nodes
+            .iter()
+            .any(|n| n.live && n.cap.object == object && n.cap.rights.contains(rights))
+    }
+
     fn refs(&self, object: Object) -> usize {
         self.nodes
             .iter()
@@ -514,6 +524,21 @@ mod tests {
             Err(CapError::Denied)
         );
         assert!(s.check(0, h, Kind::Endpoint, Rights::SEND).is_ok());
+    }
+
+    #[test]
+    fn holds_tracks_rights_across_tables() {
+        let mut s = Space::new();
+        let g = root(&mut s, 0, SRG);
+        let send = s.derive(0, g, 1, Rights::SEND, Some(1)).unwrap();
+        assert!(s.holds(EP, Rights::RECV));
+        assert!(s.holds(EP, Rights::SEND));
+        assert!(!s.holds(NT, Rights::NONE));
+        s.delete(0, g).unwrap();
+        assert!(!s.holds(EP, Rights::RECV), "only the send-only child left");
+        assert!(s.holds(EP, Rights::SEND));
+        s.delete(1, send).unwrap();
+        assert!(!s.holds(EP, Rights::NONE));
     }
 
     #[test]

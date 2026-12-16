@@ -168,11 +168,14 @@ by forcing each one.
 Known limitations, carried forward:
 
 - An endpoint lives as long as any capability to it, including send-only
-  ones held by clients. If a server dies, its clients are not told: a client
-  blocked in `send` waits forever. There is no notification of a peer's exit,
-  which recovery from service failures will need.
-- No timeouts, non-blocking IPC or call/reply; one capability per message;
-  messages are cut to the receiver's buffer without telling the sender.
+  ones held by clients. Since 2026-12-16 a sender or caller is told when
+  nobody can receive any more, or when a call is not answered (`EPIPE`,
+  exercised by `cap-check`; the wake-up of senders already queued at that
+  moment has no deterministic test). There is still no general way to wait
+  for another process's exit.
+- No timeouts or non-blocking IPC; one capability per message; messages are
+  cut to the receiver's buffer without telling the sender. `call` with
+  one-shot reply capabilities was added on 2026-12-16.
 - Authority is checked at call time; a blocked sender whose capability is
   revoked still delivers.
 - Fixed sizes: 16 capability tables of 64 slots, 512 capabilities in all;

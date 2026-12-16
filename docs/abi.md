@@ -1,9 +1,11 @@
-# User/kernel ABI (version 1, unstable)
+# User/kernel ABI (version 2, unstable)
 
 Source of truth: `kcore/src/abi.rs`, shared by the kernel and `user/ulib`.
-Until the first release this ABI may change without notice. Version 1 adds
-capabilities, IPC, notifications and device access (Phase 4); it changes
-`console_write`, so version 0 programs do not run unchanged.
+Until the first release this ABI may change without notice. Version 1 added
+capabilities, IPC, notifications and device access (Phase 4) and changed
+`console_write`. Version 2 adds `call` with reply capabilities and `EPIPE`,
+returns the physical address from `map_device` (it returned 0), and doubles
+the initial stack.
 
 ## Executables
 
@@ -20,9 +22,10 @@ capabilities, IPC, notifications and device access (Phase 4); it changes
 ## Initial state
 
 - `pc` = ELF entry, `sp` = `USER_STACK_TOP` = `0x3f_ffff_f000`.
-- 16 KiB of zeroed stack below `sp`; the page below the stack and the page
+- 32 KiB of zeroed stack below `sp`; the page below the stack and the page
   above it are unmapped.
-- All other registers are zero. There are no arguments or environment yet.
+- `a0` holds a word chosen by whoever started the process (0 for every boot
+  program so far). All other registers are zero. There is no environment.
 - A capability table holding the capabilities the kernel granted at spawn, in
   slots 0, 1, 2, ... with handles `initial_handle(i)` = `1 << 16 | i`. Slot 0
   (`STDOUT`) is a send-only capability to the console service's endpoint,
@@ -41,7 +44,7 @@ process's own table on every use.
   slot is reported as stale instead of naming the new capability.
 - Tables have 64 slots; the system holds at most 512 capabilities in all.
 - Kinds: `ENDPOINT` 1, `NOTIFICATION` 2, `DEVICE_MEMORY` 3, `IRQ` 4,
-  `DEBUG_LOG` 5.
+  `DEBUG_LOG` 5, `REPLY` 6.
 - Rights: `READ` 1, `WRITE` 2, `SEND` 4, `RECV` 8, `GRANT` 16.
 - A handle argument is checked in this order: malformed (`EBADH`), stale
   (`ESTALE`), wrong kind (`EKIND`), missing right (`EPERM`).
@@ -52,14 +55,16 @@ moved but never copied, and the set of capabilities descending from it cannot
 grow. A badge can be set when deriving from an unbadged capability; once set
 it cannot be changed. Revoking a capability deletes all of its descendants in
 every process, but not the capability itself. Deleting a capability makes its
-children children of its own parent. When the last capability to an endpoint
-or notification is deleted, the object is destroyed and any process blocked
-on it is woken with `ESTALE`.
+children children of its own parent. When the last capability to an endpoint,
+notification, device memory region or reply object is deleted, the object is
+destroyed. Processes blocked on a destroyed endpoint or notification are
+woken with `ESTALE`; a caller waiting on a destroyed reply object gets
+`EPIPE`.
 
 ## System calls
 
-`ecall` with the number in `a7` and arguments in `a0`..`a4`. Results are
-returned in `a0` (and `a1`..`a3` where listed); all other registers are
+`ecall` with the number in `a7` and arguments in `a0`..`a5`. Results are
+returned in `a0` (and `a1`..`a4` where listed); all other registers are
 preserved. Negative `a0` values are errors. "Needs" lists the kind and rights
 the handle argument must have.
 
@@ -70,17 +75,18 @@ the handle argument must have.
 | 2  | `yield`         |                            | 0                                        | |
 | 3  | `getpid`        |                            | process id (≥ 1)                         | |
 | 4  | `clock_us`      |                            | microseconds since machine reset         | |
-| 10 | `cap_info`      | h                          | kind; `a1` rights, `a2` badge            | any capability |
+| 10 | `cap_info`      | h                          | kind; `a1` rights, `a2` badge, `a3` size (device memory, else 0) | any capability |
 | 11 | `cap_derive`    | h, rights, badge           | new handle in the caller's table          | `GRANT` |
 | 12 | `cap_delete`    | h                          | 0                                        | any capability |
 | 13 | `cap_revoke`    | h                          | number of capabilities deleted           | any capability |
-| 20 | `send`          | ep, ptr, len, cap, flags   | 0                                        | `ENDPOINT`, `SEND` |
-| 21 | `recv`          | ep, ptr, max               | length; `a1` badge or bits, `a2` handle, `a3` kind | `ENDPOINT`, `RECV` |
+| 20 | `send`          | ep, ptr, len, cap, flags   | 0                                        | `ENDPOINT` or `REPLY`, `SEND` |
+| 21 | `recv`          | ep, ptr, max               | length; `a1` badge or bits, `a2` handle, `a3` kind, `a4` reply capability or 0 | `ENDPOINT`, `RECV` |
 | 22 | `notify_signal` | n, bits                    | 0                                        | `NOTIFICATION`, `SEND` |
 | 23 | `notify_wait`   | n                          | bits (non-zero)                          | `NOTIFICATION`, `RECV` |
 | 24 | `notify_bind`   | n                          | 0                                        | `NOTIFICATION`, `RECV` |
+| 25 | `call`          | ep, ptr, len, cap, flags, max | reply length; `a2` handle, `a3` kind | `ENDPOINT`, `SEND` |
 | 30 | `irq_ack`       | irq                        | 0                                        | `IRQ`, `WRITE` |
-| 31 | `map_device`    | dev, va                    | 0                                        | `DEVICE_MEMORY`, `READ`+`WRITE` |
+| 31 | `map_device`    | dev, va                    | physical address of the region           | `DEVICE_MEMORY`, `READ`+`WRITE` |
 
 Unknown numbers return `ENOSYS`.
 
@@ -95,6 +101,11 @@ Unknown numbers return `ENOSYS`.
 | `EPERM`  | -7    | missing right, amplification, copy without `GRANT`, re-badging |
 | `ENOSPC` | -8    | capability table or page-table memory full |
 | `EBUSY`  | -9    | already bound, already waited on, or address in use |
+| `EPIPE`  | -10   | nobody can receive any more, or a call was not answered |
+
+Codes -11 to -20 (`ENOENT`, `EEXIST`, `ENOTDIR`, `EISDIR`, `ENOTEMPTY`,
+`ENAMETOOLONG`, `EIO`, `EROFS`, `EFBIG`, `EBADMSG`) are reserved for services,
+so that a code means the same thing whichever side reports it.
 
 ### Buffers
 
@@ -137,9 +148,26 @@ accepted if the source is unbadged or has the same badge.
 - Senders and receivers are served in arrival order.
 - Authority is checked when a call is made: a blocked sender whose endpoint
   capability is revoked while it waits still delivers its message.
-- There is no timeout, non-blocking variant or combined call/reply. A reply
-  path is a capability the client sends along (usually derived send-only and
-  moved).
+- `send` returns `EPIPE` if no capability with `RECV` to the endpoint is
+  left. Senders already queued when the last one goes away are woken with
+  `EPIPE` (this path has no deterministic test yet).
+- There is no timeout or non-blocking variant.
+
+### `call` and reply capabilities
+
+`call` sends a message like `send` (same checks, same capability transfer)
+and then waits for the answer, which is written over the caller's buffer: up
+to `max` bytes, at most 256, cut like a `recv`. `a0` is the length, `a2` the
+handle of a capability sent with the answer (or 0), `a3` `RECV_MESSAGE`.
+
+The receiver of a call gets, in `a4` of its `recv`, a reply capability:
+kind `REPLY`, rights `SEND` only, so it cannot be copied (`EPERM`). It
+answers the call once: `send` on it never blocks, and on success the reply
+capability is deleted. Sending a reply capability with itself is `EINVAL`,
+and `call` on one is `EKIND`. The call fails with `EPIPE` if the reply
+capability is deleted unanswered or its holder exits; answering a caller
+that has gone away returns `EPIPE`. A plain `send` gives the receiver no
+reply capability (`a4` = 0).
 
 ### Notifications
 
@@ -165,10 +193,11 @@ until the holder of the `IRQ` capability calls `irq_ack`, which is `EINVAL` if
 the line has not fired.
 
 `map_device` maps a device's register pages read/write at `va` (page-aligned,
-inside the user range; otherwise `EINVAL`). If any target page is already
-mapped it returns `EBUSY`; if page-table memory runs out it returns `ENOSPC`
-and leaves nothing mapped. Device pages are unmapped, never freed, when the
-process ends.
+inside the user range; otherwise `EINVAL`) and returns the region's physical
+address. If any target page is already mapped it returns `EBUSY`; if
+page-table memory runs out it returns `ENOSPC` and leaves nothing mapped.
+Device pages belong to the device memory object: they are unmapped, never
+freed, when the process ends. `cap_info` reports the region's size in `a3`.
 
 ## Console service protocol
 
@@ -192,4 +221,5 @@ A terminated process's capabilities are deleted.
 ## Not yet provided
 
 Process creation from userspace, memory allocation, threads, timeouts and
-non-blocking IPC, notification of a peer's exit, files, arguments.
+non-blocking IPC, waiting for another process to exit (only callers and
+senders are told, with `EPIPE`), files.

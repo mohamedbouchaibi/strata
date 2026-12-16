@@ -88,12 +88,22 @@ platform          OpenSBI, QEMU virt: UART, CLINT/PLIC, VirtIO block/net/gpu/inp
   node records its parent, forming the derivation tree that `cap_revoke`
   walks. The structure is host-tested, including a 20,000-step random test
   checked against an independent model of the tree.
-- Kernel objects (`kernel/src/object.rs`): endpoints and notifications are
-  created by the kernel at boot and destroyed with their last capability;
-  device memory regions, interrupt lines and the debug log are fixed.
+- Kernel objects (`kernel/src/object.rs`): endpoints, notifications and
+  device memory regions are created by the kernel at boot and destroyed with
+  their last capability. Reply objects are created by `call`, one per call
+  waiting for an answer, and destroyed when answered or deleted. Interrupt
+  lines and the debug log are fixed.
 - IPC is synchronous rendezvous: the kernel copies the message directly from
   the sender's buffer to the receiver's (through the identity map) and moves
   or copies at most one capability. There is no kernel buffering.
+- `call` leaves the caller blocked on a reply object; the receiver gets the
+  only capability to it. Answering, deleting it or exiting all end the wait,
+  the last two with `EPIPE`. The kernel tracks, per endpoint, whether any
+  capability with `RECV` remains (`CapSpace::holds`); when none does, sends
+  fail with `EPIPE` instead of waiting forever.
+- Device registers are mapped into a driver with a software PTE bit
+  (`PTE_SHARED`, RSW bit 8). Page-table teardown skips pages with that bit:
+  they belong to the device memory object, not the process.
 - Interrupts: the PLIC's lines are claimed by the kernel, signalled to the
   notification attached to the line, and completed only when the driver calls
   `irq_ack`. The PLIC context is fixed to hart 0, S-mode.
